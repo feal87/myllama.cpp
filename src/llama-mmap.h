@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 #include <cstdio>
+#include <string>
 
 // staging buffer size for direct I/O reads, 64MB works well for NVMe drives
 #define LLAMA_DIRECT_IO_BUFFER_SIZE (64 * 1024 * 1024)
@@ -24,6 +25,8 @@ struct llama_file {
 
     size_t tell() const;
     size_t size() const;
+
+    const std::string & name() const; // path this file was opened from
 
     int file_id() const; // fileno overload
 
@@ -51,13 +54,21 @@ struct llama_mmap {
 
     llama_mmap(const llama_mmap &) = delete;
     llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false,
-               const ranges & lazy_ranges = {});
+               const ranges & lazy_ranges = {}, bool map = true);
     ~llama_mmap();
 
     size_t size() const;
     void * addr() const;
 
+    // path of the file this mapping was created from (for out-of-band reads
+    // that need to reopen the file, e.g. unbuffered staging)
+    const std::string & name() const;
+
     void unmap_fragment(size_t first, size_t last);
+
+    // Best-effort prefetch of mapped host ranges (PrefetchVirtualMemory on
+    // Windows, posix_madvise POSIX_MADV_WILLNEED on POSIX). No-op on other platforms.
+    static bool prefetch(const std::vector<std::pair<const void *, size_t>> & ranges);
 
     static const bool SUPPORTED;
 
@@ -72,6 +83,18 @@ struct llama_mlock {
 
     void init(void * ptr);
     void grow_to(size_t target_size);
+
+    // bytes actually locked so far (may be less than the last grow_to() target
+    // if locking failed partway through -- see failed_already in the impl)
+    size_t size() const;
+
+    // On Windows, raise the process working-set minimum to accommodate a lock budget.
+    // This is a best-effort reservation; it does not lock or fault pages in.
+    static bool reserve_working_set(size_t bytes);
+
+    // explicitly unlock the pages (NOT called by the destructor -- the default
+    // behavior is to leave pages locked until process exit, matching mlock(2))
+    void unlock();
 
     static const bool SUPPORTED;
 

@@ -1055,6 +1055,9 @@ struct llama_model {
 
     bool has_tensor_overrides() const;
 
+    // true when --load-mode dio routed the MoE expert tensors to the Disk buffer
+    bool has_disk_weights() const;
+
     const struct ggml_tensor * get_tensor(const char * name) const;
 
     // the RoPE of a layer, used by both the model graph and the K-shift
@@ -1066,6 +1069,11 @@ struct llama_model {
     // the YaRN attention factor before the ggml cancellation and rope_attn_factor multiplier
     // models override it to interpret legacy GGUF rope.scaling.* keys
     virtual float get_yarn_attn_factor(const llama_cparams & cparams) const;
+
+
+    // location of a host-resident tensor inside the model file it was mapped
+    // from (for out-of-band reads that need to reopen the file)
+    bool tensor_file_region(const struct ggml_tensor * t, std::string & path, size_t & offs) const;
 
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;
@@ -1094,6 +1102,10 @@ struct llama_model {
 
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
+
+
+    // arch-specific tier stats, printed at the shared --experts-stats-interval cadence
+    virtual void print_extra_stats() const {}
 
 protected:
     llama_model_params params;

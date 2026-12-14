@@ -176,7 +176,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_KIMI_K3,          "kimi-k3"          },
     { LLM_ARCH_KIMI_K31,         "kimi-k31"         },
     { LLM_ARCH_RAON1_MINI,       "raon1"            },
-    { LLM_ARCH_GLM5_NEXT,        "glm5-next"        },
+    { LLM_ARCH_GLM5_NEXT,        "glm5next"         },
     { LLM_ARCH_TALKIE,           "talkie"           },
     { LLM_ARCH_MELLUM,           "mellum"           },
     { LLM_ARCH_NANBEIGE,         "nanbeige"         },

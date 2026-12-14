@@ -1,6 +1,7 @@
 #include "llama-model.h"
 
 #include "llama-arch.h"
+#include "llama-disk-buft.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
 #include "llama-impl.h"
@@ -1485,6 +1486,11 @@ struct llama_model::impl {
     llama_mmaps mappings;
     std::vector<std::string> mapping_paths;
 
+    // tensor name -> (file path, absolute offset). Filled from the loader so the
+    // disk staging can locate a tensor's bytes even when nothing is mapped and
+    // the tensor has no data pointer (disk-stream mode).
+    std::map<std::string, std::pair<std::string, size_t>> tensor_regions;
+
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
@@ -1594,6 +1600,8 @@ void llama_model_base::load_stats(llama_model_loader & ml) {
 
 void llama_model_base::load_hparams(llama_model_loader & ml) {
     const gguf_context * ctx = ml.metadata;
+
+    hparams.sparse_attn = params.sparse_attn;
 
     // get metadata as string
     for (int i = 0; i < gguf_get_n_kv(ctx); i++) {
@@ -2032,6 +2040,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
+    // remember where every weight lives in the files: disk-stream tensors have no
+    // mapping to derive it from later
+    for (const auto & it : ml.weights_map) {
+        if (it.second.idx < ml.files.size()) {
+            pimpl->tensor_regions[it.first] = { ml.files[it.second.idx]->name(), it.second.offs };
+        }
+    }
+
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data
     std::vector<std::pair<ggml_context *, std::vector<ggml_backend_buffer_t>>> ctx_bufs;
@@ -2090,6 +2106,32 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     bufs.emplace_back(buf);
                 }
             }
+        } else if (llama_disk_buft_is(buft)) {
+            // streamed weights: no RAM and no mapping. Reserve address space so the
+            // tensors get a non-null data pointer (the scheduler then leaves them
+            // alone) but commit nothing; the graph substitutes the real tensors.
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, 0);
+            if (buf == nullptr) {
+                throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
+            }
+            const auto align4k = [](size_t x) { return (x + 4095) & ~(size_t) 4095; };
+            size_t total = 4096;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                total += align4k(ggml_backend_buft_get_alloc_size(buft, t));
+            }
+            char * scratch = (char *) llama_disk_buft_reserve(total);
+            if (scratch == nullptr) {
+                throw std::runtime_error("unable to reserve the disk-stream address space");
+            }
+            size_t off = 0;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                t->buffer = buf;
+                t->data   = scratch + off;
+                off += align4k(ggml_backend_buft_get_alloc_size(buft, t));
+            }
+            LLAMA_LOG_DEBUG("%s: reserved %.2f GiB of address space at %p for %s weights\n",
+                           __func__, total / (1024.0 * 1024.0 * 1024.0), (void *) scratch, ggml_backend_buft_name(buft));
+            bufs.emplace_back(buf);
         } else {
             ggml_backend_buffer_t buf;
             if (ml.no_alloc) {
@@ -2966,6 +3008,17 @@ bool llama_model::has_tensor_overrides() const {
     return pimpl->has_tensor_overrides;
 }
 
+bool llama_model::has_disk_weights() const {
+    for (const auto & it : tensors_by_name) {
+        const ggml_tensor * t = it.second;
+        if (t != nullptr && t->buffer != nullptr &&
+                llama_disk_buft_is(ggml_backend_buffer_get_type(t->buffer))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const ggml_tensor * llama_model::get_tensor(const char * name) const {
     auto it = std::find_if(tensors_by_name.begin(), tensors_by_name.end(),
             [name](const std::pair<std::string, ggml_tensor *> & it) {
@@ -3036,6 +3089,32 @@ float llama_model::get_yarn_attn_factor(const llama_cparams & cparams) const {
     }
 
     return yarn;
+}
+
+
+bool llama_model::tensor_file_region(const ggml_tensor * t, std::string & path, size_t & offs) const {
+    if (t == nullptr) {
+        return false;
+    }
+    if (t->data != nullptr) {
+        const char * p = (const char *) t->data;
+        for (const auto & mapping : pimpl->mappings) {
+            const char * base = (const char *) mapping->addr();
+            if (base != nullptr && p >= base && p < base + mapping->size()) {
+                path = mapping->name();
+                offs = (size_t) (p - base);
+                return true;
+            }
+        }
+    }
+    // disk-stream tensors are not mapped and have no data pointer
+    const auto it = pimpl->tensor_regions.find(ggml_get_name(t));
+    if (it != pimpl->tensor_regions.end()) {
+        path = it->second.first;
+        offs = it->second.second;
+        return true;
+    }
+    return false;
 }
 
 float llama_model::get_rope_freq_base (const llama_cparams & cparams, int il) const {
@@ -3202,13 +3281,17 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_GLM5_NEXT:
             {
                 // KDA layers are recurrent, the DSA layers use a K-only MLA cache plus an indexer cache.
-                // tThe Nextn block is never attended by the trunk graph
+                // The NextN block is never attended by the trunk graph
                 llama_memory_hybrid_idx::layer_filter_cb filter_attn = [&](uint32_t il) {
                     return il < hparams.n_layer() && !hparams.is_recr(il);
                 };
-                llama_memory_hybrid_idx::layer_filter_cb filter_idx = [&](uint32_t il) {
-                    return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
-                };
+                // full attention does not allocate the indexer cache at all, so no pool state is built
+                llama_memory_hybrid_idx::layer_filter_cb filter_idx = nullptr;
+                if (hparams.sparse_attn) {
+                    filter_idx = [&](uint32_t il) {
+                        return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
+                    };
+                }
                 llama_memory_hybrid_idx::layer_filter_cb filter_recr = [&](uint32_t il) {
                     return il < hparams.n_layer() && hparams.is_recr(il);
                 };
@@ -3219,7 +3302,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         throw std::runtime_error("GLM5-Next MTP requires the NextN block, convert without --no-mtp");
                     }
                     filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
-                    filter_idx  = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                    if (hparams.sparse_attn) {
+                        filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                    }
                     filter_recr = [&](uint32_t)    { return false; };
                 }
 
@@ -3494,10 +3579,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             return il < hparams.n_layer() && hparams.is_recr(il);
                         };
 
-                        if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0) {
-                            // QSA runs on the dense-attention layers only
+                        if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0 && hparams.sparse_attn) {
+                            // QSA runs on the dense-attention layers only, and only where the
+                            // metadata gives a block size and the process opted in
+                            // (--sparse-attn). Everywhere else the indexer cache would
+                            // reserve buffers nothing will ever touch
                             filter_idx = [&](uint32_t il) {
-                                return il < hparams.n_layer() && !hparams.is_recr(il);
+                                return il < hparams.n_layer() &&
+                                       !hparams.is_recr(il) && hparams.dsv4_compress_ratios[il] > 0;
                             };
                         }
 
@@ -3717,6 +3806,7 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        /*.ple_cache_mib               =*/ 64,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
@@ -3728,6 +3818,7 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.sparse_attn                 =*/ false,
     };
 
     return result;

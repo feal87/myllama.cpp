@@ -1,5 +1,6 @@
 #include "llama-model-loader.h"
 
+#include "llama-disk-buft.h"
 #include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -562,8 +563,9 @@ llama_model_loader::llama_model_loader(
 
     tensor_buft_overrides = param_tensor_buft_overrides_p;
 
-    this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
+    this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_MMAP_PIN || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
+    this->disk_stream   = this->use_direct_io;
 
     if (!fname.empty()) {
         // Load the main GGUF
@@ -1191,7 +1193,7 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 
     // do not lazy-read small tensors, it has significant overhead and is not worth it
     constexpr size_t auto_min_size = 4ull * 1024 * 1024 * 1024;
-    if (mode != LLAMA_LAZY_MODE_ON && ggml_nbytes(t) <= auto_min_size) {
+    if (mode == LLAMA_LAZY_MODE_AUTO && ggml_nbytes(t) <= auto_min_size) {
         return false;
     }
 
@@ -1415,13 +1417,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+        // disk-stream mode: expert weights are read on demand, never resident
+        if (disk_stream && (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
+                            tn.tensor == LLM_TENSOR_FFN_UP_EXPS   ||
+                            tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS)) {
+            buft = llama_disk_buft();
+        }
+
         if (!buft) {
             buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list);
             if (!buft) {
                 throw std::runtime_error(format("failed to find a compatible buffer type for tensor %s", tn.str().c_str()));
             }
         }
-
         // avoid using a host buffer when using mmap
         auto * buft_dev = ggml_backend_buft_get_device(buft);
         if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
@@ -1611,8 +1619,15 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
+            // map a file only when it actually needs a mapping: everything when
+            // use_mmap, otherwise just the files holding lazy tensors. A file left
+            // unmapped keeps its unbuffered reads at full speed. A lazy tensor with
+            // a direct reader maps nothing (the arch reads its rows itself).
+            const bool need_map = use_mmap ||
+                    (!lazy.for_file(idx).empty() && !lazy.is_direct_file(idx));
+
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
+                    lazy.for_file(idx), need_map);
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
@@ -1672,6 +1687,12 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges 
 
 std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
     GGML_ASSERT(idx < mappings.size());
+
+    if (mappings.at(idx)->size() == 0) {
+        // no section for this file: a lazy tensor on it is served by a direct
+        // reader, so there is no range to hand to a host-pointer buffer
+        return {};
+    }
 
     // data of this context, and data of the other contexts that share the same file
     // a weight that is mapped in several contexts (e.g. the token embedding) is not foreign data
@@ -1880,6 +1901,21 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        // streamed weights are never read at load: the graph reads them from the
+        // disk-backed substitute tensors (staging slab / decode cache)
+        if (cur->buffer != nullptr && llama_disk_buft_is(ggml_backend_buffer_get_type(cur->buffer))) {
+            size_done += n_size;
+            continue;
+        }
+
+        // a direct-read lazy tensor (--lazy-mode on-direct) is served by the
+        // arch's own reader, so it is not materialized here and its file is not
+        // mapped either
+        if (lazy.is_direct_tensor(ggml_get_name(cur))) {
+            size_done += n_size;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 

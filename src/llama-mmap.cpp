@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <mutex>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -32,6 +33,7 @@
     #include <malloc.h>
     #include <windows.h>
     #include <io.h>
+    #include <fcntl.h>
 #endif
 
 #if defined(__APPLE__)
@@ -58,6 +60,28 @@ static std::string llama_format_win_err(DWORD err) {
     std::string ret(buf, size);
     LocalFree(buf);
     return ret;
+}
+
+// Cache hint for the read-only handle the model mapping is created from.
+// Default is FILE_FLAG_RANDOM_ACCESS (see the file open comment); the
+// LLAMA_MMAP_CACHE_HINT env var overrides it so the two phases can be
+// compared on one binary. Read once per process.
+static DWORD llama_file_cache_hint() {
+    static const DWORD hint = [] {
+        const char * v = getenv("LLAMA_MMAP_CACHE_HINT");
+        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "random") == 0 || std::strcmp(v, "0") == 0) {
+            return (DWORD) FILE_FLAG_RANDOM_ACCESS;
+        }
+        if (std::strcmp(v, "sequential") == 0 || std::strcmp(v, "1") == 0) {
+            return (DWORD) FILE_FLAG_SEQUENTIAL_SCAN;
+        }
+        if (std::strcmp(v, "none") == 0 || std::strcmp(v, "default") == 0) {
+            return (DWORD) 0;
+        }
+        LLAMA_LOG_WARN("warning: unknown LLAMA_MMAP_CACHE_HINT '%s', using random\n", v);
+        return (DWORD) FILE_FLAG_RANDOM_ACCESS;
+    }();
+    return hint;
 }
 #endif
 
@@ -165,9 +189,41 @@ struct llama_file::impl {
     }
 
     void init_buffered_io(const char * mode) {
-        fp = ggml_fopen(fname.c_str(), mode);
-        if (fp == NULL) {
-            throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
+        const bool read_only = std::strchr(mode, 'r') != nullptr && std::strchr(mode, 'w') == nullptr &&
+                               std::strchr(mode, '+') == nullptr;
+        if (read_only) {
+            // Model files are accessed at random offsets (expert rows via mmap
+            // page faults interleaved with our PrefetchVirtualMemory calls).
+            // Random access is the default: without it the cache manager may
+            // apply sequential read-ahead to this file object and treat the
+            // mapping as a streamed file (aggressive trim/eviction of the pages
+            // we explicitly want to keep). LLAMA_MMAP_CACHE_HINT=sequential
+            // trades that decode locality for prefill read-ahead; "none" leaves
+            // the hint to the OS. This mirrors the Linux path, which marks the
+            // on-demand ranges POSIX_MADV_RANDOM.
+            HANDLE hFile = CreateFileA(fname, GENERIC_READ,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       NULL, OPEN_EXISTING,
+                                       FILE_ATTRIBUTE_NORMAL | llama_file_cache_hint(), NULL);
+            if (hFile == INVALID_HANDLE_VALUE) {
+                throw std::runtime_error(format("failed to open %s: %s", fname,
+                                                llama_format_win_err(GetLastError()).c_str()));
+            }
+            const int fd = _open_osfhandle((intptr_t) hFile, _O_RDONLY);
+            if (fd < 0) {
+                CloseHandle(hFile);
+                throw std::runtime_error(format("failed to open %s: %s", fname, strerror(errno)));
+            }
+            fp = _fdopen(fd, mode);
+            if (fp == NULL) {
+                _close(fd);
+                throw std::runtime_error(format("failed to open %s: %s", fname, strerror(errno)));
+            }
+        } else {
+            fp = ggml_fopen(fname, mode);
+            if (fp == NULL) {
+                throw std::runtime_error(format("failed to open %s: %s", fname, strerror(errno)));
+            }
         }
         fp_win32 = (HANDLE) _get_osfhandle(_fileno(fp));
         seek(0, SEEK_END);
@@ -625,8 +681,9 @@ struct llama_file::impl {
         }
     }
     int fd = -1;
-    std::string fname;
 #endif
+
+    std::string fname;
 
     size_t read_alignment() const {
         return alignment;
@@ -653,6 +710,10 @@ size_t llama_file::read_alignment() const { return pimpl->read_alignment(); }
 bool llama_file::has_direct_io() const { return pimpl->has_direct_io(); }
 
 const char * llama_file::path() const { return pimpl->fname.c_str(); }
+
+const std::string & llama_file::name() const {
+    return pimpl->fname;
+}
 
 int llama_file::file_id() const {
 #ifdef _WIN32
@@ -707,8 +768,16 @@ struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
 
-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
+    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges, bool map) {
+        name = file->name();
         size = file->size();
+        if (!map) {
+            // no section is created for this file, so unbuffered reads on it stay
+            // fast (a live section caps them near the cache-manager rate)
+            size = 0;
+            addr = nullptr;
+            return;
+        }
         int fd = file->file_id();
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
@@ -814,10 +883,17 @@ struct llama_mmap::impl {
 #elif defined(_WIN32)
     HANDLE hMapping = nullptr;
 
-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
+    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges, bool map) {
         GGML_UNUSED(numa);
 
+        name = file->name();
         size = file->size();
+
+        if (!map) {
+            size = 0;
+            addr = nullptr;
+            return;
+        }
 
         HANDLE hFile = (HANDLE) _get_osfhandle(file->file_id());
 
@@ -853,8 +929,11 @@ struct llama_mmap::impl {
                 }
                 if (!entries.empty() &&
                         !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
-                    LLAMA_LOG_WARN("warning: PrefetchVirtualMemory failed: %s\n",
-                            llama_format_win_err(GetLastError()).c_str());
+                    const DWORD error = GetLastError();
+                    if (error != ERROR_NOT_LOCKED) {
+                        LLAMA_LOG_WARN("warning: PrefetchVirtualMemory failed: %s\n",
+                                llama_format_win_err(error).c_str());
+                    }
                 }
             }
 #else
@@ -883,11 +962,17 @@ struct llama_mmap::impl {
         }
     }
 #else
-    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
+    impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges, bool map) {
         GGML_UNUSED(file);
         GGML_UNUSED(prefetch);
         GGML_UNUSED(numa);
         GGML_UNUSED(lazy_ranges);
+
+        if (!map) {
+            size = 0;
+            addr = nullptr;
+            return;
+        }
 
         throw std::runtime_error("mmap not supported");
     }
@@ -900,18 +985,85 @@ struct llama_mmap::impl {
     }
 #endif
 
+    std::string name;
     void * addr;
     size_t size;
 };
 
 llama_mmap::llama_mmap(struct llama_file * file, size_t prefetch, bool numa,
-        const ranges & lazy_ranges) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges)) {}
+        const ranges & lazy_ranges, bool map) : pimpl(std::make_unique<impl>(file, prefetch, numa, lazy_ranges, map)) {}
 llama_mmap::~llama_mmap() = default;
 
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
+const std::string & llama_mmap::name() const { return pimpl->name; }
+
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+
+bool llama_mmap::prefetch(const std::vector<std::pair<const void *, size_t>> & ranges) {
+#if defined(_WIN32) && _WIN32_WINNT >= 0x0602
+    if (ranges.empty()) {
+        return true;
+    }
+
+    using prefetch_virtual_memory_fn = BOOL (WINAPI *) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static const prefetch_virtual_memory_fn prefetch_virtual_memory = [] {
+        HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+        return kernel32 != nullptr
+            ? reinterpret_cast<prefetch_virtual_memory_fn>(GetProcAddress(kernel32, "PrefetchVirtualMemory"))
+            : nullptr;
+    }();
+    if (prefetch_virtual_memory == nullptr) {
+        return false;
+    }
+
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+    entries.reserve(ranges.size());
+    for (const auto & range : ranges) {
+        if (range.first == nullptr || range.second == 0) {
+            continue;
+        }
+        WIN32_MEMORY_RANGE_ENTRY entry;
+        entry.VirtualAddress = const_cast<void *>(range.first);
+        entry.NumberOfBytes = (SIZE_T) range.second;
+        entries.push_back(entry);
+    }
+    if (entries.empty() || prefetch_virtual_memory(
+            GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0) != FALSE) {
+        return true;
+    }
+
+    // PrefetchVirtualMemory is only a hint. Windows can reject ranges that are
+    // already resident or otherwise not eligible for prefetch; do not turn that
+    // into a warning on every routing event.
+    return GetLastError() == ERROR_NOT_LOCKED;
+#elif defined(_POSIX_MAPPED_FILES)
+    // posix_madvise(POSIX_MADV_WILLNEED) is a hint that schedules kernel readahead
+    // for the mapped range; it is page-aligned and returns immediately.
+    bool all_ok = true;
+    const size_t page_size = sysconf(_SC_PAGESIZE);
+    for (const auto & range : ranges) {
+        if (range.first == nullptr || range.second == 0) {
+            continue;
+        }
+        const uintptr_t beg = (uintptr_t) range.first;
+        const uintptr_t end = beg + range.second;
+        const uintptr_t a0 = beg & ~(uintptr_t) (page_size - 1);
+        const uintptr_t a1 = (end + page_size - 1) & ~(uintptr_t) (page_size - 1);
+        if (a1 <= a0) {
+            continue;
+        }
+        if (posix_madvise((void *) a0, a1 - a0, POSIX_MADV_WILLNEED) != 0) {
+            all_ok = false;
+        }
+    }
+    return all_ok;
+#else
+    GGML_UNUSED(ranges);
+    return true;
+#endif
+}
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
@@ -1004,8 +1156,11 @@ struct llama_mlock::impl {
 
     static void raw_unlock(void * ptr, size_t len) {
         if (!VirtualUnlock(ptr, len)) {
-            LLAMA_LOG_WARN("warning: failed to VirtualUnlock buffer: %s\n",
-                    llama_format_win_err(GetLastError()).c_str());
+            const DWORD error = GetLastError();
+            if (error != ERROR_NOT_LOCKED) {
+                LLAMA_LOG_WARN("warning: failed to VirtualUnlock buffer: %s\n",
+                        llama_format_win_err(error).c_str());
+            }
         }
     }
 #else
@@ -1020,6 +1175,42 @@ struct llama_mlock::impl {
 
     static void raw_unlock(const void * addr, size_t len) {}
 #endif
+
+    static bool reserve_working_set(size_t bytes) {
+#if defined(_WIN32)
+        static std::mutex mutex;
+        static SIZE_T reserved_minimum = 0;
+        std::lock_guard<std::mutex> lock(mutex);
+
+        if (bytes == 0 || bytes <= reserved_minimum) {
+            return true;
+        }
+
+        SIZE_T min_ws_size, max_ws_size;
+        if (!GetProcessWorkingSetSize(GetCurrentProcess(), &min_ws_size, &max_ws_size)) {
+            LLAMA_LOG_WARN("warning: GetProcessWorkingSetSize failed: %s\n",
+                    llama_format_win_err(GetLastError()).c_str());
+            return false;
+        }
+        if ((SIZE_T) bytes <= min_ws_size) {
+            reserved_minimum = min_ws_size;
+            return true;
+        }
+
+        SIZE_T new_minimum = (SIZE_T) bytes;
+        SIZE_T new_maximum = std::max(max_ws_size, new_minimum);
+        if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), new_minimum, new_maximum, 0)) {
+            LLAMA_LOG_WARN("warning: SetProcessWorkingSetSizeEx failed: %s\n",
+                    llama_format_win_err(GetLastError()).c_str());
+            return false;
+        }
+        reserved_minimum = new_minimum;
+        return true;
+#else
+        GGML_UNUSED(bytes);
+        return true;
+#endif
+    }
 
     impl() : addr(NULL), size(0), failed_already(false) {}
 
@@ -1055,6 +1246,13 @@ llama_mlock::~llama_mlock() = default;
 
 void llama_mlock::init(void * ptr) { pimpl->init(ptr); }
 void llama_mlock::grow_to(size_t target_size) { pimpl->grow_to(target_size); }
+size_t llama_mlock::size() const { return pimpl->size; }
+bool llama_mlock::reserve_working_set(size_t bytes) { return impl::reserve_working_set(bytes); }
+void llama_mlock::unlock() {
+    if (pimpl->addr != NULL && pimpl->size > 0) {
+        pimpl->raw_unlock(pimpl->addr, pimpl->size);
+    }
+}
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mlock::SUPPORTED = true;
