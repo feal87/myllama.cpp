@@ -1273,19 +1273,9 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     // DSV4 concatenates raw K with the compressed CSA/HCA K in the same attention,
     // so all caches must keep one format. Keep them out of the lazy KV ladder.
     kv_raw = std::make_unique<llama_kv_cache_iswa>(
-<<<<<<< C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/cur
             model, no_alloc, hparams_raw, type_k, type_v,
             v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch,
-            nullptr, filter_raw, reuse, nullptr);
-||||||| C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/base
-            model, hparams_raw, type_k, type_v,
-            v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch, n_pad,
-            nullptr, filter_raw, reuse, nullptr);
-=======
-            model, hparams_raw, type_k, type_v,
-            v_trans, offload, swa_full, unified_raw, kv_size, n_seq_max, n_ubatch, n_pad,
-            nullptr, filter_raw, reuse, nullptr, false);
->>>>>>> C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/fork
+            nullptr, filter_raw, reuse, nullptr, /* lazy_enable */ false);
 
     // V4.1: CSA slot = ratio 2, HCA slot = ratio 1, no overlap and no indexer compressor; the index K is stored
     // next to the compressed KV ([kv | index K]) and only the KV source layers own rows
@@ -1387,55 +1377,25 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
     kv_csa = std::make_unique<llama_kv_cache>(
-<<<<<<< C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/cur
             model, no_alloc, hparams_csa, type_k, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
-||||||| C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/base
-            model, hparams_csa, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_CSA_RATIO), 256u), n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
-=======
-            model, hparams_csa, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_CSA_RATIO), 256u), n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr, "", false);
->>>>>>> C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/fork
+            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr, "", /* is_indexer */ false, /* lazy_enable */ false);
 
     LLAMA_LOG_INFO("%s: creating DSV4 HCA compressed KV cache, size = %u cells\n",
             __func__, dsv4_comp_size(kv_size, ratio_hca));
 
     kv_hca = std::make_unique<llama_kv_cache>(
-<<<<<<< C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/cur
             model, no_alloc, hparams_hca, type_k, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u), n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
-||||||| C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/base
-            model, hparams_hca, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_HCA_RATIO), 256u), n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
-=======
-            model, hparams_hca, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_HCA_RATIO), 256u), n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr, "", false);
->>>>>>> C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/fork
+            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr, "", /* is_indexer */ false, /* lazy_enable */ false);
 
     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells\n",
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
     kv_lid = std::make_unique<llama_kv_cache>(
-<<<<<<< C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/cur
             model, no_alloc, hparams_lid, type_k, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr);
-||||||| C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/base
-            model, hparams_lid, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_CSA_RATIO), 256u), n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
-=======
-            model, hparams_lid, type_k, type_v,
-            v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, DSV4_CSA_RATIO), 256u), n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr, "", false);
->>>>>>> C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/fork
+            0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr, "", /* is_indexer */ true, /* lazy_enable */ false);
 
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);
 

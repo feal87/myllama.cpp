@@ -731,8 +731,8 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
         cb(cur, "hc_ffn_pre", il);
 
         ggml_build_forward_expand(gf, residual);
-        ggml_build_forward_expand(gf, post);
-        ggml_build_forward_expand(gf, comb);
+        ggml_build_forward_expand(gf, ffn_hc.post);
+        ggml_build_forward_expand(gf, ffn_hc.comb);
 
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
@@ -750,9 +750,9 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
             // can launch it while the host experts (and their disk reads) run
             llm_graph_build_shexp_fn build_shexp = [this, il](ggml_tensor * inp) -> ggml_tensor * {
                 ggml_tensor * ffn_shexp = build_ffn(inp,
-                        this->model.layers[il].ffn_up_shexp,   nullptr, nullptr,
-                        this->model.layers[il].ffn_gate_shexp, nullptr, nullptr,
-                        this->model.layers[il].ffn_down_shexp, nullptr, nullptr,
+                        this->model.layers[il].ffn_up_shexp,   nullptr,
+                        this->model.layers[il].ffn_gate_shexp, nullptr,
+                        this->model.layers[il].ffn_down_shexp, nullptr,
                         nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
                 cb(ffn_shexp, "ffn_shexp", il);
                 return ffn_shexp;
@@ -769,8 +769,7 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
                     il,
-                    nullptr, nullptr,
-                    nullptr, nullptr, build_shexp);
+                    nullptr, nullptr, nullptr, build_shexp);
             cur = moe_out;
             cb(cur, "ffn_out", il);
         }
@@ -1065,8 +1064,8 @@ llama_model_glm5_next::graph::build_dsa_layer(
 
     ggml_tensor * sel = prev_sel;
     if (!hparams.sparse_attn) {
-        // dense: every cached latent is visible, causality is already in kq_mask
-        sel = kq_mask;
+        // dense: every cached latent is visible, causality is already in the mask
+        sel = inp_attn->self_attn_mask.raw;
     } else if (il >= (int) hparams.n_layer() || hparams.is_indexer_full(il)) { // the NextN block always has a full indexer
         sel = build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, il);
 

@@ -12,7 +12,7 @@ git rm -q -f docs/moe-cache.md scripts/moe-cache-tune.py tests/test-moe-cache-op
 # both classes are named llama_moe_cache, so also match the upstream-only members
 leftovers="moe_cache_size|moe_cache_slru|moe_cache_cpu_share|llama_moe_cache_ptr|get_slot_map"
 leftovers+="|llama_moe_cache_layer_experts|llama_moe_cache_same_layout|llama_moe_cache_is_host_weight"
-leftovers+="|llama-moe-cache|build_moe_cache_slots|moe-cache|MOE_CACHE"
+leftovers+="|llama-moe-cache|build_moe_cache_slots|moe-cache-mib|moe-cache-cpu-share|docs/moe-cache|moe-cache-tune|test-moe-cache-ops|MOE_CACHE"
 
 if git grep -n -E "$leftovers" -- common src include tests tools; then
     echo "error: upstream MoE cache leftovers found, strip them before committing" >&2

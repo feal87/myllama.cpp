@@ -2542,7 +2542,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     blocked.insert(split->graph.nodes[j]);
                 }
                 for (int i = 0; i < next->n_inputs; i++) {
-                    blocked.insert(tensor_copy(next->inputs[i], next_backend_id, sched->cur_copy));
+                    blocked.insert(tensor_copy(next->inputs[i].tensor, next_backend_id, sched->cur_copy));
                 }
 
                 std::unordered_set<const ggml_tensor *> prefix;

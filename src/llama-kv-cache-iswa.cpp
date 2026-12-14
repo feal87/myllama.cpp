@@ -26,20 +26,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-<<<<<<< C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/cur
-    const  layer_share_cb & share) :
-    llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
-            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share) {
-||||||| C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/base
-    const  layer_share_cb & share) :
-    llama_kv_cache_iswa(model, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
-            kv_size, n_seq_max, n_ubatch, n_pad, mem_other, filter, reuse, share) {
-=======
     const  layer_share_cb & share,
                  bool   lazy_enable) :
-    llama_kv_cache_iswa(model, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
-            kv_size, n_seq_max, n_ubatch, n_pad, mem_other, filter, reuse, share, lazy_enable) {
->>>>>>> C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/fork
+    llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
+            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share, lazy_enable) {
 }
 
 llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -105,38 +95,18 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     }
 
     kv_base = std::make_unique<llama_kv_cache>(
-<<<<<<< C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/cur
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
-||||||| C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/base
-            model, hparams, type_k, type_v,
-            v_trans, offload, unified, size_base, n_seq_max, n_pad,
-            0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
-=======
-            model, hparams, type_k, type_v,
-            v_trans, offload, unified, size_base, n_seq_max, n_pad,
             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share,
-            "", lazy_enable);
->>>>>>> C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/fork
+            "", /* is_indexer */ false, /* lazy_enable */ lazy_enable);
 
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
-<<<<<<< C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/cur
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
-            hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
-||||||| C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/base
-            model, hparams, type_k, type_v,
-            v_trans, offload, unified, size_swa, n_seq_max, n_pad,
-            hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
-=======
-            model, hparams, type_k, type_v,
-            v_trans, offload, unified, size_swa, n_seq_max, n_pad,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share,
-            "", lazy_enable, /* lazy_min_rung_cells */ swa_full ? 0 : n_ubatch);
->>>>>>> C:/Users/feal8/AppData/Local/Temp/tmp.j7UudIpAb1/fork
+            "", /* is_indexer */ false, /* lazy_enable */ lazy_enable, /* lazy_min_rung_cells */ swa_full ? 0 : n_ubatch);
 }
 
 void llama_kv_cache_iswa::clear(bool data) {

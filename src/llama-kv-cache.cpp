@@ -343,7 +343,7 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    bool lazy_quant = lazy_enable && !lazy_stages.empty() && !v_trans && n_stream == 1 && other == nullptr && !hparams.no_alloc;
+    bool lazy_quant = lazy_enable && !lazy_stages.empty() && !v_trans && n_stream == 1 && other == nullptr;
 
     if (lazy_quant) {
         // each rung is carved from the same pool, so a rung can spend the bytes the

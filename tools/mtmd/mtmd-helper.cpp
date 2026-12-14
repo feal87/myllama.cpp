@@ -648,15 +648,6 @@ bool mtmd_helper_video_supported(void) {
 #endif
 }
 
-bool mtmd_helper_support_video(const mtmd_context * ctx) {
-#ifdef MTMD_VIDEO
-    return mtmd_support_vision(ctx);
-#else
-    GGML_UNUSED(ctx);
-    return false;
-#endif
-}
-
 //
 // Video input helpers
 //

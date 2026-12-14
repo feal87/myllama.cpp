@@ -2439,6 +2439,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          llm_graph_build_shexp_fn build_shexp,
          ggml_tensor * post_exp_norm,
                float   post_exp_norm_eps) const {
+    const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
@@ -3182,72 +3183,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     return moe_out;
 }
 
-||||||| C:/Users/feal8/AppData/Local/Temp/tmp.UbJoFFrlNA/base
-    return moe_out;
-}
-
-ggml_tensor * llm_graph_context::build_moe_cache_slots(
-         ggml_tensor * selected_experts,
-         ggml_tensor * up_exps,
-         ggml_tensor * gate_exps,
-         ggml_tensor * down_exps,
-         ggml_tensor * gate_up_exps,
-                 int   il) const {
-    if (moe_cache == nullptr) {
-        return nullptr;
-    }
-
-    ggml_tensor * slot_map = moe_cache->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0]);
-    if (slot_map == nullptr) {
-        return nullptr;
-    }
-    for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
-        if (w != nullptr && moe_cache->get_experts(w) == nullptr) {
-            return nullptr;
-        }
-    }
-
-    ggml_tensor * ids = selected_experts;
-    if (!ggml_is_contiguous(ids)) {
-        ids = ggml_cont(ctx0, ids);
-    }
-    ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
-
-    // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
-    // the callback reads the selected experts, uploads the missing ones and updates the slot map
-    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
-    if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
-        return nullptr;
-    }
-    ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
-    cb(slots, "ffn_moe_slots", il);
-
-    // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
-    ggml_build_forward_expand(gf, slots);
-
-    return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]); // [n_expert_used, n_tokens]
-}
-
-=======
-    if (shexp) {
-        moe_out = ggml_add(ctx0, moe_out, shexp);
-    }
-
-    // disk-stage real-damage measurement: the squared norm of the whole branch,
-    // routed experts plus the shared expert, so the drop perturb can be reported
-    // against the output the layer actually produces. Same decode-only gate as
-    // ffn_moe_out_norm, and read back the same way
-    if (dc != nullptr && dc->force_weights_host && n_tokens == 1) {
-        ggml_tensor * branch_norm = ggml_sum_rows(ctx0, ggml_sqr(ctx0, moe_out));
-        cb(branch_norm, "ffn_branch_out_norm", il);
-        ggml_set_output(branch_norm);
-        ggml_build_forward_expand(gf, branch_norm);
-    }
-
-    return moe_out;
-}
-
->>>>>>> C:/Users/feal8/AppData/Local/Temp/tmp.UbJoFFrlNA/fork
 // input embeddings with optional lora
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();

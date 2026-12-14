@@ -574,8 +574,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             n_captured += graph->instances.size();
         }
         if (n_captured > 0) {
-            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again
-", device, n_captured);
+            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
         }
         ctx.cuda_graphs.clear();
 #endif // USE_CUDA_GRAPH
@@ -589,16 +588,14 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         if (err == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
             const size_t cached_bytes = pool_size;
-            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying
-",
+            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
                            device, size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
             CUDA_CHECK(cudaDeviceSynchronize());
             clear_pool();
             invalidate_cuda_graphs();
             err = ggml_cuda_device_malloc(ptr, size, device);
             if (err == cudaSuccess) {
-                GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded
-", device);
+                GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
             }
         }
         if (err != cudaSuccess) {
@@ -677,9 +674,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         if (!try_malloc(&ptr, look_ahead_size)) {
-            GGML_ABORT(GGML_CUDA_NAME " pool[%d]: out of device memory allocating %.2f MiB
-", device, look_ahead_size/1024.0/1024.0);
-        }
+            GGML_ABORT(GGML_CUDA_NAME " pool[%d]: out of device memory allocating %.2f MiB\n", device, look_ahead_size/1024.0/1024.0);
         }
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
@@ -990,6 +985,22 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
+    }
+
+    // debug pool: no caching, so nothing to size, reserve or trim
+    size_t size() const override {
+        return pool_size;
+    }
+
+    bool reserve(size_t) override {
+        return true;
+    }
+
+    size_t trim() override {
+        return 0;
+    }
+
+    void reset_peak() override {
     }
 };
 

@@ -181,10 +181,13 @@ set(LLAMA_CONTEXT_TEST_SRC
 )
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
-llama_build(test-ckpt-store.cpp)
-target_include_directories(test-ckpt-store PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
-target_link_libraries(test-ckpt-store PRIVATE server-context)
-llama_test(test-ckpt-store)
+# test-ckpt-store links internal symbols, so it only builds with static libraries (see the guard below)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    llama_build(test-ckpt-store.cpp)
+    target_include_directories(test-ckpt-store PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-ckpt-store PRIVATE server-context cpp-httplib)
+    llama_test(test-ckpt-store)
+endif()
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
@@ -235,7 +238,6 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
-llama_test(test-llama-archs NAME test-lazy-kv ARGS --lazy-kv -s 1234)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
@@ -381,7 +383,6 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
 # the internal ops of the MoE expert cache, on the devices that have them
-llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)

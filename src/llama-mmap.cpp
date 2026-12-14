@@ -201,28 +201,28 @@ struct llama_file::impl {
             // trades that decode locality for prefill read-ahead; "none" leaves
             // the hint to the OS. This mirrors the Linux path, which marks the
             // on-demand ranges POSIX_MADV_RANDOM.
-            HANDLE hFile = CreateFileA(fname, GENERIC_READ,
+            HANDLE hFile = CreateFileA(fname.c_str(), GENERIC_READ,
                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                        NULL, OPEN_EXISTING,
                                        FILE_ATTRIBUTE_NORMAL | llama_file_cache_hint(), NULL);
             if (hFile == INVALID_HANDLE_VALUE) {
-                throw std::runtime_error(format("failed to open %s: %s", fname,
+                throw std::runtime_error(format("failed to open %s: %s", fname.c_str(),
                                                 llama_format_win_err(GetLastError()).c_str()));
             }
             const int fd = _open_osfhandle((intptr_t) hFile, _O_RDONLY);
             if (fd < 0) {
                 CloseHandle(hFile);
-                throw std::runtime_error(format("failed to open %s: %s", fname, strerror(errno)));
+                throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
             }
             fp = _fdopen(fd, mode);
             if (fp == NULL) {
                 _close(fd);
-                throw std::runtime_error(format("failed to open %s: %s", fname, strerror(errno)));
+                throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
             }
         } else {
-            fp = ggml_fopen(fname, mode);
+            fp = ggml_fopen(fname.c_str(), mode);
             if (fp == NULL) {
-                throw std::runtime_error(format("failed to open %s: %s", fname, strerror(errno)));
+                throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
             }
         }
         fp_win32 = (HANDLE) _get_osfhandle(_fileno(fp));
@@ -682,8 +682,6 @@ struct llama_file::impl {
     }
     int fd = -1;
 #endif
-
-    std::string fname;
 
     size_t read_alignment() const {
         return alignment;

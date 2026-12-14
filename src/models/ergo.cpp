@@ -157,7 +157,7 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
                     il,
-                    nullptr, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, nullptr,
                     layer.ffn_post_exp_norm, hparams.f_norm_rms_eps);
             cb(moe_out, "ffn_moe_out", il);
 

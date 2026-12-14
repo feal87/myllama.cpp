@@ -1195,7 +1195,7 @@ void llama_context::sched_reserve() {
         // here instead of OOMing mid-run. Skipped while a lazy ladder is in
         // flight: the tail positions would address rows past the current rung,
         // which the graph rejects
-        if (!model.hparams.no_alloc && memory != nullptr && !memory->get_has_lazy_quant()) {
+        if (!model.no_alloc() && memory != nullptr && !memory->get_has_lazy_quant()) {
             const uint32_t n_probe_seqs    = std::max<uint32_t>(1, cparams.n_seq_max);
             const uint32_t n_probe_seq_tok = n_tokens_max / n_probe_seqs;
 
@@ -3660,7 +3660,6 @@ uint32_t llama_context::graph_max_nodes() const {
     if (disk_stage != nullptr || moe_cache != nullptr) {
         res += 64u*model.hparams.n_layer_all;
     }
-    }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
@@ -3836,8 +3835,6 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
-        /*.prec_policy =*/ &model.prec_policy,
-        /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -3928,7 +3925,8 @@ ggml_status llama_context::graph_compute(
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
-    auto & st = static_cast<llama_context *>(user_data)->copy_experts;
+    auto * lctx = static_cast<llama_context *>(user_data);
+    auto & st = lctx->copy_experts;
 
     // the ids must be computed before the split starts, so only the first node of the split is considered
     if (ggml_graph_n_nodes(graph) == 0) {
@@ -3986,10 +3984,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, (last - first + 1)*expert_size + padding);
 
         first = last + 1;
-    }
-
-    if (lctx->moe_cache) {
-        lctx->moe_cache->flush_uploads(backend);
     }
 
     return true;
@@ -4178,7 +4172,7 @@ private:
 
     struct read_info {
         ggml_tensor * tensor;
-        size_t data_offset;
+        const uint8_t * ptr;
         size_t size;
         size_t offset;
         llama_io_tensor_conversion conversion;
@@ -5158,7 +5152,7 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
-    if (model.hparams.no_alloc) {
+    if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
