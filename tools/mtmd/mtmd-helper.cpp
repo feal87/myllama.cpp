@@ -1158,6 +1158,30 @@ bool mtmd_helper_model_can_chat(const llama_context * lctx, const mtmd_context *
     return mtmd_helper_get_capabilities(llama_get_model(lctx), mctx).chat;
 }
 
+mtmd_helper_cap mtmd_helper_get_capabilities_from_file(const llama_model * model, const char * mmproj_fname) {
+    mtmd_helper_cap cap = {};
+    cap.chat     = true;
+    cap.text_gen = true;
+    if (mmproj_fname == nullptr || mmproj_fname[0] == '\0') {
+        return cap;
+    }
+
+    const mtmd_caps fc = mtmd_get_cap_from_file(mmproj_fname);
+    cap.vision    = fc.inp_vision;
+    cap.audio     = fc.inp_audio;
+    cap.audio_gen = fc.gen_audio;
+    cap.video     = cap.vision && video_builtin_decoder() != nullptr;
+
+    // the streaming / duplex / speaker-ref capabilities need the model config
+    // inside the mmproj, they are only available once it is loaded
+
+    // a tts model without a chat template only outputs audio, it cannot be used for chat
+    cap.text_gen = !cap.audio_gen || llama_model_chat_template(model, nullptr) != nullptr;
+    cap.chat     = cap.text_gen && llama_model_n_tokens_delay(model) == 0;
+
+    return cap;
+}
+
 bool mtmd_helper_support_video(const mtmd_context * ctx) {
     return mtmd_support_vision(ctx) && video_builtin_decoder() != nullptr;
 }

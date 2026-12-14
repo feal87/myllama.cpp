@@ -26,6 +26,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -97,7 +98,7 @@ struct server_ckpt_store {
     bool session_diverged(int slot_id, const server_tokens & tokens) const;
 
     // persist the session sidecar: token list, full state and on-disk checkpoints
-    void write_meta(int slot_id, const server_tokens & tokens, const std::list<common_prompt_checkpoint> & checkpoints);
+    void write_meta(int slot_id, const server_tokens & tokens, const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints);
 
     // pick the persisted session whose token list is the longest prefix of `tokens`
     bool find_best(const server_tokens & tokens, size_t & index, float & f_keep, float & f_sim) const;
@@ -105,7 +106,7 @@ struct server_ckpt_store {
     // make a persisted session the active one for the slot, returns its tokens,
     // full state and checkpoints
     bool adopt(int slot_id, size_t index, server_tokens & tokens,
-            full_state & full, std::list<common_prompt_checkpoint> & checkpoints);
+            full_state & full, std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints);
 
     // read a record part back, dst must hold size bytes
     bool read(int slot_id, uint64_t file_id, uint64_t off, size_t size, uint8_t * dst);
@@ -143,7 +144,7 @@ private:
         std::string dir;
         server_tokens tokens;
         full_state  full;
-        std::list<common_prompt_checkpoint> checkpoints;
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
         std::filesystem::file_time_type mtime;
     };
 
@@ -168,7 +169,7 @@ private:
         bool        has_meta = false;
         server_tokens meta_tokens;
         full_state  full;
-        std::list<common_prompt_checkpoint> meta_ckpts;
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> meta_ckpts;
     };
 
     void load_index();

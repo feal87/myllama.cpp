@@ -284,6 +284,11 @@ typedef struct mtmd_helper_cap mtmd_helper_cap;
 // mctx can be NULL (text-only model)
 MTMD_API struct mtmd_helper_cap mtmd_helper_get_capabilities(const struct llama_model * model, const struct mtmd_context * mctx);
 
+// same as mtmd_helper_get_capabilities(), but the mmproj is not loaded: the
+// input modalities are read from the mmproj file itself. Used by
+// --mmproj-hot-swap, where the mmproj context is not resident between prompts
+MTMD_API struct mtmd_helper_cap mtmd_helper_get_capabilities_from_file(const struct llama_model * model, const char * mmproj_fname);
+
 DEPRECATED(MTMD_API bool mtmd_helper_model_can_chat(const struct llama_context * lctx, const struct mtmd_context * mctx),
            "use mtmd_helper_get_capabilities() instead");
 DEPRECATED(MTMD_API bool mtmd_helper_support_video(const struct mtmd_context * ctx),

@@ -242,7 +242,7 @@ void server_ckpt_store::load_index() {
                 referenced.push_back(s.full.file_id);
             }
             for (const auto & c : s.checkpoints) {
-                referenced.push_back(c.disk_id);
+                referenced.push_back(c->disk_id);
             }
 
             std::error_code ec2;
@@ -395,7 +395,7 @@ bool server_ckpt_store::read_meta(const std::filesystem::path & meta_path, sessi
         return false;
     }
 
-    std::list<common_prompt_checkpoint> checkpoints;
+    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
     for (uint64_t i = 0; i < checkpoint_count; ++i) {
         int64_t n_tokens = 0;
         int32_t id_task = -1;
@@ -450,21 +450,21 @@ bool server_ckpt_store::read_meta(const std::filesystem::path & meta_path, sessi
             continue;
         }
 
-        common_prompt_checkpoint checkpoint;
-        checkpoint.n_tokens  = n_tokens;
-        checkpoint.id_task   = -1; // task ids from a previous run are meaningless
-        checkpoint.pos_min   = (llama_pos) pos_min;
-        checkpoint.pos_max   = (llama_pos) pos_max;
-        checkpoint.len_ctx     = len_ctx;
-        checkpoint.fingerprint = fingerprint;
-        checkpoint.on_disk   = true;
-        checkpoint.disk_id   = disk_id;
-        checkpoint.off_tgt   = off_tgt;
-        checkpoint.size_tgt  = size_tgt;
-        checkpoint.off_dft   = off_dft;
-        checkpoint.size_dft  = size_dft;
-        checkpoint.off_spec  = off_spec;
-        checkpoint.size_spec = size_spec;
+        auto checkpoint = std::make_shared<common_prompt_checkpoint>();
+        checkpoint->n_tokens  = n_tokens;
+        checkpoint->id_task   = -1; // task ids from a previous run are meaningless
+        checkpoint->pos_min   = (llama_pos) pos_min;
+        checkpoint->pos_max   = (llama_pos) pos_max;
+        checkpoint->len_ctx     = len_ctx;
+        checkpoint->fingerprint = fingerprint;
+        checkpoint->on_disk   = true;
+        checkpoint->disk_id   = disk_id;
+        checkpoint->off_tgt   = off_tgt;
+        checkpoint->size_tgt  = size_tgt;
+        checkpoint->off_dft   = off_dft;
+        checkpoint->size_dft  = size_dft;
+        checkpoint->off_spec  = off_spec;
+        checkpoint->size_spec = size_spec;
         checkpoints.push_back(std::move(checkpoint));
     }
 
@@ -750,8 +750,8 @@ bool server_ckpt_store::load_attention(int slot_id, llama_context * ctx, llama_s
     // the caches agree on a position again.
     const common_prompt_checkpoint * best = nullptr;
     for (const auto & c : it->second.meta_ckpts) {
-        if (c.on_disk && c.size_tgt > 0 && (best == nullptr || c.n_tokens > best->n_tokens)) {
-            best = &c;
+        if (c->on_disk && c->size_tgt > 0 && (best == nullptr || c->n_tokens > best->n_tokens)) {
+            best = c.get();
         }
     }
     if (best == nullptr) {
@@ -771,14 +771,14 @@ bool server_ckpt_store::load_attention(int slot_id, llama_context * ctx, llama_s
     return true;
 }
 
-void server_ckpt_store::write_meta(int slot_id, const server_tokens & tokens, const std::list<common_prompt_checkpoint> & checkpoints) {
+void server_ckpt_store::write_meta(int slot_id, const server_tokens & tokens, const std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints) {
     auto it = slots.find(slot_id);
     if (it == slots.end() || it->second.dir.empty()) {
         return;
     }
     slot_state & s = it->second;
 
-    std::list<common_prompt_checkpoint> disk;
+    std::list<std::shared_ptr<const common_prompt_checkpoint>> disk;
     uint32_t flags = tokens.has_mtmd ? META_FLAG_MTMD : 0;
     if (cfg.partial_ckpt) {
         flags |= META_FLAG_PARTIAL;
@@ -787,14 +787,14 @@ void server_ckpt_store::write_meta(int slot_id, const server_tokens & tokens, co
         flags |= META_FLAG_HAS_FULL;
     }
     for (const auto & c : checkpoints) {
-        if (!c.on_disk) {
+        if (!c->on_disk) {
             continue;
         }
         // a checkpoint can outlive the prompt it was made from when the session
         // switches to a shorter history; never let it into the sidecar
-        if (c.n_tokens <= 0 || c.n_tokens > (int64_t) tokens.size()) {
+        if (c->n_tokens <= 0 || c->n_tokens > (int64_t) tokens.size()) {
             LOG_WRN("[ckpt-store] dropping checkpoint n_tokens=%" PRId64 " for a %zu token session\n",
-                    c.n_tokens, tokens.size());
+                    c->n_tokens, tokens.size());
             continue;
         }
         disk.push_back(c);
@@ -835,20 +835,20 @@ void server_ckpt_store::write_meta(int slot_id, const server_tokens & tokens, co
     }
 
     for (const auto & c : disk) {
-        const int64_t  n_tokens  = c.n_tokens;
-        const int32_t  id_task   = c.id_task;
+        const int64_t  n_tokens  = c->n_tokens;
+        const int32_t  id_task   = c->id_task;
         const uint32_t reserved  = 0;
-        const int64_t  pos_min   = c.pos_min;
-        const int64_t  pos_max   = c.pos_max;
-        const uint64_t disk_id   = c.disk_id;
-        const uint64_t off_tgt   = c.off_tgt;
-        const uint64_t size_tgt  = c.size_tgt;
-        const uint64_t off_dft   = c.off_dft;
-        const uint64_t size_dft  = c.size_dft;
-        const uint64_t off_spec  = c.off_spec;
-        const uint64_t size_spec = c.size_spec;
-        const int64_t  len_ctx     = c.len_ctx;
-        const uint64_t fingerprint = c.fingerprint;
+        const int64_t  pos_min   = c->pos_min;
+        const int64_t  pos_max   = c->pos_max;
+        const uint64_t disk_id   = c->disk_id;
+        const uint64_t off_tgt   = c->off_tgt;
+        const uint64_t size_tgt  = c->size_tgt;
+        const uint64_t off_dft   = c->off_dft;
+        const uint64_t size_dft  = c->size_dft;
+        const uint64_t off_spec  = c->off_spec;
+        const uint64_t size_spec = c->size_spec;
+        const int64_t  len_ctx     = c->len_ctx;
+        const uint64_t fingerprint = c->fingerprint;
 
         ok = ok &&
             server_disk_meta_write(body, n_tokens) &&
@@ -949,7 +949,7 @@ bool server_ckpt_store::find_best(const server_tokens & tokens, size_t & out_ind
 }
 
 bool server_ckpt_store::adopt(int slot_id, size_t index_pos, server_tokens & tokens,
-        full_state & full, std::list<common_prompt_checkpoint> & checkpoints) {
+        full_state & full, std::list<std::shared_ptr<const common_prompt_checkpoint>> & checkpoints) {
     if (index_pos >= index.size()) {
         return false;
     }
@@ -971,8 +971,8 @@ bool server_ckpt_store::adopt(int slot_id, size_t index_pos, server_tokens & tok
         next_file_id = s.full.file_id + 1;
     }
     for (const auto & c : s.checkpoints) {
-        if (c.disk_id >= next_file_id) {
-            next_file_id = c.disk_id + 1;
+        if (c->disk_id >= next_file_id) {
+            next_file_id = c->disk_id + 1;
         }
     }
 
@@ -1038,7 +1038,7 @@ void server_ckpt_store::finalize(int slot_id) {
     for (const uint64_t file_id : s.pending_remove) {
         bool referenced = file_id == s.full.file_id;
         for (const auto & c : s.meta_ckpts) {
-            if (c.disk_id == file_id) {
+            if (c->disk_id == file_id) {
                 referenced = true;
                 break;
             }

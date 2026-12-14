@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <vector>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -197,6 +198,17 @@ struct server_task {
     std::string             cli_prompt;
     std::vector<raw_buffer> cli_files;
 
+    // --mmproj-hot-swap: multimodal inputs are tokenized later, on the decode
+    // thread, so the MoE expert cache pool can be released before the mmproj is
+    // loaded. Holds the raw prompt, its files and the parsed message delimiters
+    bool                        mtmd_deferred = false;
+    bool                        mtmd_has_template = false;
+    bool                        mtmd_chat_input_special = true;
+    common_chat_session         mtmd_session;
+    std::string                 mtmd_prompt;
+    std::vector<raw_buffer>     mtmd_files;
+    common_chat_msg_delimiters  mtmd_delims;
+
     server_task_type type;
 
     // used by SERVER_TASK_TYPE_SLOT_SAVE, SERVER_TASK_TYPE_SLOT_RESTORE, SERVER_TASK_TYPE_SLOT_ERASE
@@ -313,7 +325,7 @@ struct server_task {
         return ids;
     }
 
-    void apply_chat_session(const common_chat_session & session) {
+    void apply_chat_session(const common_chat_session & session, bool with_spans = true) {
         if (!session.has_template()) {
             return;
         }
@@ -321,7 +333,9 @@ struct server_task {
         session.apply_sampling(params.sampling);
         params.chat_format = session.format();
         params.antiprompt.insert(params.antiprompt.end(), session.additional_stops().begin(), session.additional_stops().end());
-        params.message_spans = tokens.find_message_spans(session.message_delimiters());
+        if (with_spans) {
+            params.message_spans = tokens.find_message_spans(session.message_delimiters());
+        }
     }
 
     void add_child(int id_parent, int id_child) {

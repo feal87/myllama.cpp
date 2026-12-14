@@ -49,13 +49,22 @@ struct server_prompt {
     // has_new_tokens: the new prompt is longer than n_prefix
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
     // pos_min: min position of the live state
+    // req: the request tokens when the slot checkpoint store (--cache-disk) is in
+    // use: the checkpoints are then verified against them by fingerprint instead of
+    // the live-cache heuristics
     // n_past == 0 without a checkpoint means that nothing can be reused
-    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min,
+                                  const server_tokens * req = nullptr) const;
 };
 
 struct server_prompt_data {
     common_state_data main;
     common_state_data drft;
+
+    void clear() {
+        main.clear();
+        drft.clear();
+    }
 
     size_t size() const {
         return main.size() + drft.size();

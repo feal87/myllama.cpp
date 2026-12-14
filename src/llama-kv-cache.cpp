@@ -3847,6 +3847,18 @@ llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv,
         llama_kv_cache::slot_info_vec_t sinfos,
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
+    // the context can be used to build a graph before apply() is called (the
+    // graph reserve probes build the real prefill graph from a prepared batch),
+    // so size n_kv from the cells the ubatch will occupy
+    if (!this->sinfos.empty()) {
+        uint32_t max_cell = 0;
+        for (uint32_t s = 0; s < this->sinfos[0].n_stream(); ++s) {
+            for (const uint32_t idx : this->sinfos[0].idxs[s]) {
+                max_cell = std::max(max_cell, idx + 1);
+            }
+        }
+        n_kv = std::min(kv->get_size(), std::max<uint32_t>(256, GGML_PAD(max_cell, 256)));
+    }
 }
 
 llama_kv_cache_context::~llama_kv_cache_context() = default;

@@ -10,7 +10,8 @@
 // server_prompt
 //
 
-server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
+server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min,
+        const server_tokens * req) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
     res.pos_next = tokens.pos_next(n_prefix);
@@ -23,6 +24,48 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
     if (pos_min < pos_min_thold) {
+        return res;
+    }
+
+    if (req != nullptr) {
+        // --cache-disk: the checkpoints are verified against the request's token
+        // prefix by fingerprint. the disk store checkpoints every batch, so a
+        // session that grew past one batch is off the cold-fill grid: those
+        // positions are still valid, an off-grid restore only changes the
+        // reduction order of the reprocessed tail
+        const auto it = checkpoints.rend();
+        (void) it;
+        auto best = checkpoints.rend();
+        // a request that contains media has no verifiable checkpoint
+        if (!req->has_media()) {
+            const llama_tokens & req_tokens = req->get_tokens();
+            for (auto cit = checkpoints.rbegin(); cit != checkpoints.rend(); ++cit) {
+                const auto & cur = **cit;
+                // the saved state must cover exactly the current request's tokens
+                if (cur.n_tokens <= 0 || cur.n_tokens > (int64_t) req_tokens.size()) {
+                    continue;
+                }
+                if (cur.fingerprint != common_prompt_checkpoint::hash_tokens(req_tokens.data(), cur.n_tokens)) {
+                    continue;
+                }
+                if (best == checkpoints.rend() || cur.n_tokens > (*best)->n_tokens) {
+                    best = cit;
+                }
+            }
+        }
+
+        if (best == checkpoints.rend()) {
+            res.n_past   = 0;
+            res.pos_next = 0;
+            return res;
+        }
+
+        const auto & cur = **best;
+        // the verified checkpoint is authoritative: reprocess from exactly its
+        // token position, not from the live cache's prefix
+        res.n_past   = (int) cur.n_tokens;
+        res.pos_next = (llama_pos) cur.n_tokens;
+        res.ckpt     = *best;
         return res;
     }
 
@@ -95,6 +138,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     // calculate checkpoints size to see if it will fit with the prompt
     size_t checkpoints_size = 0;
     for (const auto & ckpt : prompt.checkpoints) {
+        if (ckpt->on_disk) {
+            continue; // lives in the slot checkpoint store, not here
+        }
         checkpoints_size += ckpt->size();
     }
 
@@ -114,6 +160,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
+            it->data.clear();
             it = states.erase(it);
         } else {
             ++it;
@@ -126,6 +173,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
+            states.front().data.clear();
             states.pop_front();
         }
     }
@@ -149,17 +197,20 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
-    states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-            /*.lora        =*/ prompt.lora,
-        },
-        /*.data   =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
-        },
-    });
+    server_prompt_cache_state state;
+    state.prompt.tokens = prompt.tokens.clone();
+    state.prompt.lora   = prompt.lora;
+
+    for (const auto & checkpoint : prompt.checkpoints) {
+        if (!checkpoint->on_disk) {
+            state.prompt.checkpoints.push_back(checkpoint);
+        }
+    }
+
+    state.data.main = std::move(state_data_tgt);
+    state.data.drft = std::move(state_data_dft);
+
+    states.push_back(std::move(state));
 
     return &states.back();
 }
@@ -279,6 +330,7 @@ void server_prompt_cache::update() {
         while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
+            states.front().data.clear();
             states.pop_front();
         }
     }
@@ -294,6 +346,7 @@ void server_prompt_cache::update() {
             SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
                     limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
 
+            states.front().data.clear();
             states.pop_front();
         }
     }
