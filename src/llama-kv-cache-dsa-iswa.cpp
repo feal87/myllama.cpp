@@ -72,7 +72,8 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
     kv_swa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
-            hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
+            hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr,
+            "", /* is_indexer */ false, /* lazy_enable */ true, /* lazy_min_rung_cells */ swa_full ? 0 : n_ubatch);
 }
 
 void llama_kv_cache_dsa_iswa::clear(bool data) {
@@ -227,10 +228,33 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_update(llama_context * lc
     return std::make_unique<llama_kv_cache_dsa_iswa_context>(this, lctx, optimize);
 }
 
+bool llama_kv_cache_dsa_iswa::try_lazy_quantize(llama_context * lctx) {
+    const bool dsa = (!lctx || kv_dsa->get_needs_lazy_quant()) && kv_dsa->try_lazy_quantize(lctx);
+    const bool swa = (!lctx || kv_swa->get_needs_lazy_quant()) && kv_swa->try_lazy_quantize(lctx);
+
+    return dsa || swa;
+}
+
+bool llama_kv_cache_dsa_iswa::get_has_lazy_quant() const {
+    return kv_dsa->get_has_lazy_quant() || kv_swa->get_has_lazy_quant();
+}
+
+bool llama_kv_cache_dsa_iswa::can_reset_lazy_quant() const {
+    return kv_dsa->can_reset_lazy_quant() || kv_swa->can_reset_lazy_quant();
+}
+
+bool llama_kv_cache_dsa_iswa::reset_lazy_quant() {
+    const bool dsa = kv_dsa->reset_lazy_quant();
+    const bool swa = kv_swa->reset_lazy_quant();
+
+    return dsa || swa;
+}
+
 bool llama_kv_cache_dsa_iswa::get_can_shift() const {
     return kv_dsa->get_can_shift() &&
            kv_swa->get_can_shift() &&
-           kv_dsa->get_mla()->get_size() == kv_swa->get_size();
+           // compare final capacities: the two ladders can sit on different rungs
+           kv_dsa->get_mla()->get_size_target() == kv_swa->get_size_target();
 }
 
 void llama_kv_cache_dsa_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {

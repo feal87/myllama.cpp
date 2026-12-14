@@ -129,6 +129,26 @@ struct llama_memory_i {
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update
     virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;
 
+    virtual bool try_lazy_quantize(llama_context * lctx) {
+        GGML_UNUSED(lctx);
+        return false;
+    }
+
+    virtual bool get_has_lazy_quant() const {
+        return false;
+    }
+
+    // true when this memory has a lazy quantization ladder that can be reset
+    virtual bool can_reset_lazy_quant() const {
+        return false;
+    }
+
+    // go back to the high-precision overlay of the lazy ladder. only a cache
+    // with no data can do this: the downshift already lost precision
+    virtual bool reset_lazy_quant() {
+        return false;
+    }
+
     // getters
     virtual bool get_can_shift() const = 0;
 
@@ -156,6 +176,12 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    // attention-only position range, used to build an append-only attention log.
+    // the setter merges the range into the live cache instead of replacing the sequence.
+    // the default implementations throw; only the caches that support range states override them.
+    virtual void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags = 0) const;
+    virtual void state_read_range (llama_io_read_i  & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags = 0);
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

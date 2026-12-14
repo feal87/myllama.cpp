@@ -116,7 +116,14 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // mirror caches (indexer, lightning indexer) track the main cache cell for cell,
+        // so they keep one format instead of running their own ladder
+                     bool   lazy_enable = true,
+        // a small cache (SWA) has no rung that can hold a batch before the first,
+        // so the ladder would advance on the first prefill. pin the whole cache
+        // at the first rung when it holds fewer than this many cells
+                     uint32_t lazy_min_rung_cells = 0);
 
     ~llama_kv_cache() = default;
 
@@ -132,6 +139,16 @@ public:
     llama_memory_context_ptr init_full() override;
 
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
+
+    bool try_lazy_quantize(llama_context * lctx) override;
+
+    bool get_has_lazy_quant() const override;
+
+    bool can_reset_lazy_quant() const override;
+
+    bool reset_lazy_quant() override;
+
+    bool get_needs_lazy_quant() const;
 
     bool get_can_shift() const override;
 
@@ -153,11 +170,15 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags = 0) const override;
+    void state_read_range (llama_io_read_i  & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags = 0) override;
+
     //
     // llama_kv_cache specific API
     //
 
     uint32_t get_size()     const;
+    uint32_t get_size_target() const;  // final cell capacity after a lazy in-flight downshift (== get_size() otherwise)
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
@@ -182,8 +203,9 @@ public:
             llama_io_read_i & io,
                llama_seq_id   seq_id,
       llama_state_seq_flags   flags,
-            slot_info_vec_t * sinfos_out,
-      const slot_info_vec_t * sinfos_in);
+          slot_info_vec_t *   sinfos_out,
+    const slot_info_vec_t *   sinfos_in,
+                       bool   merge = false);
 
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
@@ -204,8 +226,10 @@ public:
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
     // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    // use_target: size the view for the final lazy format (larger type after the in-flight
+    // downshift); used by the worst-case graph reserve so it never has to grow mid-session
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, bool use_target = false) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, bool use_target = false) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -289,11 +313,24 @@ private:
         ggml_tensor * k_scale;
         ggml_tensor * v_scale;
 
+        ggml_tensor * k_target;
+        ggml_tensor * v_target;
+
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
 
+
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        std::vector<ggml_tensor *> k_stream_target;
+        std::vector<ggml_tensor *> v_stream_target;
+
+        // lazy ladder: one view per rung, k_step[0] is the overlay, k_step.back() is the target
+        std::vector<ggml_tensor *> k_step;
+        std::vector<ggml_tensor *> v_step;
+        std::vector<std::vector<ggml_tensor *>> k_stream_step;
+        std::vector<std::vector<ggml_tensor *>> v_stream_step;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -301,14 +338,28 @@ private:
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 
+    struct cache_format {
+        uint32_t size = 0;
+        ggml_type type_k = GGML_TYPE_F16;
+        ggml_type type_v = GGML_TYPE_F16;
+        uint32_t n_rot_k = 0;
+        uint32_t n_rot_v = 0;
+    };
+
+    cache_format current;
+    cache_format target;
+
+    // lazy ladder of rungs from the overlay (front) to the target (back)
+    std::vector<cache_format> lazy_ladder;
+    uint32_t lazy_step = 0;
+
+    bool has_lazy_ladder   = false;
+    bool lazy_quant_pending = false;
+
     // SWA
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
-
-    // env: LLAMA_ATTN_ROT_DISABLE
-    uint32_t n_rot_k = 0;
-    uint32_t n_rot_v = 0;
 
     // if all layers participating in the cache have constant head size, the value is stored here
     // otherwise the value is -1
@@ -381,7 +432,7 @@ private:
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
-    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr, bool merge = false);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
@@ -441,6 +492,9 @@ public:
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+
+    // The full K storage tensor of the layer, spanning all streams.
+    ggml_tensor * get_k_storage(int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory
@@ -505,7 +559,10 @@ private:
     // a heuristic, to avoid attending the full cache if it is not yet utilized
     // as the cache gets filled, the benefit from this heuristic disappears
     int32_t n_kv;
-
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // worst-case graph reserve: size the graphs against the final lazy format, so the
+    // scheduler buffer covers the cache even after an in-flight downshift expands it
+    bool reserve = false;
 };

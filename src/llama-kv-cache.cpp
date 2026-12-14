@@ -58,6 +58,144 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
     }
 }
 
+static ggml_tensor * llama_kv_cache_view_as_3d(
+        ggml_context * ctx,
+        ggml_tensor  * src,
+        ggml_type      type,
+        int64_t        ne0,
+        int64_t        ne1,
+        int64_t        ne2,
+        size_t         view_offs) {
+    ggml_tensor * result = ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
+
+    GGML_ASSERT(result->data == nullptr);
+    GGML_ASSERT(result->view_src == nullptr);
+    GGML_ASSERT(view_offs + ggml_nbytes(result) <= ggml_nbytes(src));
+
+    result->view_src  = src;
+    result->view_offs = view_offs;
+
+    return result;
+}
+
+// types a lazy rung can use and a checkpoint can convert between
+static bool llama_kv_cache_is_lazy_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static ggml_type llama_kv_cache_type_from_name(const char * name) {
+    for (int i = 0; i < GGML_TYPE_COUNT; ++i) {
+        const ggml_type type = (ggml_type) i;
+
+        if (strcmp(ggml_type_name(type), name) == 0) {
+            return type;
+        }
+    }
+
+    return GGML_TYPE_COUNT;
+}
+
+// parse "f16,q8_0,q4_0" into the rung types, empty on any bad entry
+static std::vector<ggml_type> llama_kv_cache_parse_ladder(const char * env) {
+    std::vector<ggml_type> result;
+
+    const std::string spec(env);
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        const size_t comma = spec.find(',', pos);
+        std::string item = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+
+        const size_t b = item.find_first_not_of(" \t");
+        const size_t e = item.find_last_not_of(" \t");
+        item = b == std::string::npos ? std::string() : item.substr(b, e - b + 1);
+
+        const ggml_type type = llama_kv_cache_type_from_name(item.c_str());
+        if (item.empty() || type == GGML_TYPE_COUNT || !llama_kv_cache_is_lazy_type(type)) {
+            return {};
+        }
+
+        result.push_back(type);
+
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+
+    return result;
+}
+
+static std::string llama_kv_cache_trim(const std::string & s) {
+    const size_t b = s.find_first_not_of(" \t");
+    if (b == std::string::npos) {
+        return {};
+    }
+
+    const size_t e = s.find_last_not_of(" \t");
+    return s.substr(b, e - b + 1);
+}
+
+// legacy single step derived from the configured type
+static std::vector<ggml_type> llama_kv_cache_legacy_ladder(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q8_0: return { GGML_TYPE_F16,  GGML_TYPE_Q8_0 };
+        case GGML_TYPE_Q4_0: return { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 };
+        default:             return {};
+    }
+}
+
+static bool llama_kv_cache_is_lower_precision(ggml_type hi, ggml_type lo) {
+    const int64_t hi_num = (int64_t) ggml_type_size(hi) * ggml_blck_size(lo);
+    const int64_t lo_num = (int64_t) ggml_type_size(lo) * ggml_blck_size(hi);
+
+    return hi_num > lo_num;
+}
+
+// parse "f16/f16,q8_0/q8_0" into (k, v) stages, empty on any bad entry
+static std::vector<std::pair<ggml_type, ggml_type>> llama_kv_cache_parse_stages(const char * env) {
+    std::vector<std::pair<ggml_type, ggml_type>> result;
+
+    const std::string spec(env);
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        const size_t comma = spec.find(',', pos);
+        const std::string item = llama_kv_cache_trim(spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
+
+        const size_t slash = item.find('/');
+        if (slash == std::string::npos) {
+            return {};
+        }
+
+        const ggml_type type_k = llama_kv_cache_type_from_name(llama_kv_cache_trim(item.substr(0, slash)).c_str());
+        const ggml_type type_v = llama_kv_cache_type_from_name(llama_kv_cache_trim(item.substr(slash + 1)).c_str());
+        if (!llama_kv_cache_is_lazy_type(type_k) || !llama_kv_cache_is_lazy_type(type_v)) {
+            return {};
+        }
+
+        result.emplace_back(type_k, type_v);
+
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+
+    return result;
+}
+
 //
 // llama_kv_cache
 //
@@ -80,7 +218,9 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                     bool   lazy_enable,
+                 uint32_t   lazy_min_rung_cells) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -99,6 +239,223 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    target = { kv_size, type_k, type_v, 0, 0 };
+
+    // A configured cache type can start in a larger, higher-precision type and
+    // be quantized in flight once those cells fill. LLAMA_KV_CACHE_LAZY_QUANT
+    // selects the ladder:
+    //   "1"                            legacy single step derived from each type
+    //   "f16,q8_0,q4_0"                one list for both roles
+    //   "k=f16,q8_0,q4_0;v=q4_0"       one list per role
+    //   "f16/f16,q8_0/q4_0,q4_0/q4_0"  explicit (k, v) stage list
+    // K and V must be non-increasing, and the last stage must be the configured
+    // (-ctk, -ctv) pair.
+    const char * LLAMA_KV_CACHE_LAZY_QUANT = getenv("LLAMA_KV_CACHE_LAZY_QUANT");
+    const char * lazy_env = LLAMA_KV_CACHE_LAZY_QUANT ? LLAMA_KV_CACHE_LAZY_QUANT : "";
+
+    std::vector<std::pair<ggml_type, ggml_type>> lazy_stages;
+
+    if (lazy_env[0] != '\0' && strcmp(lazy_env, "0") != 0) {
+        std::vector<ggml_type> lazy_types_k;
+        std::vector<ggml_type> lazy_types_v;
+        bool bad = false;
+
+        if (strcmp(lazy_env, "1") == 0) {
+            lazy_types_k = llama_kv_cache_legacy_ladder(type_k);
+            lazy_types_v = llama_kv_cache_legacy_ladder(type_v);
+        } else if (strchr(lazy_env, '/') != nullptr) {
+            lazy_stages = llama_kv_cache_parse_stages(lazy_env);
+            bad = lazy_stages.empty();
+        } else if (strchr(lazy_env, '=') != nullptr || strchr(lazy_env, ';') != nullptr) {
+            // each role can have its own ladder. a role the user does not list stays at its configured type
+            const std::string spec(lazy_env);
+            size_t pos = 0;
+            while (pos <= spec.size()) {
+                const size_t semi = spec.find(';', pos);
+                const std::string part = llama_kv_cache_trim(spec.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos));
+                const size_t eq = part.find('=');
+
+                if (eq == std::string::npos) {
+                    bad = true;
+                    break;
+                }
+
+                const std::string role = llama_kv_cache_trim(part.substr(0, eq));
+                std::vector<ggml_type> types = llama_kv_cache_parse_ladder(llama_kv_cache_trim(part.substr(eq + 1)).c_str());
+
+                std::vector<ggml_type> * dst = role == "k" ? &lazy_types_k : role == "v" ? &lazy_types_v : nullptr;
+                if (dst == nullptr || types.empty() || !dst->empty()) {
+                    bad = true;
+                    break;
+                }
+
+                *dst = std::move(types);
+
+                if (semi == std::string::npos) {
+                    break;
+                }
+                pos = semi + 1;
+            }
+
+            if (!bad) {
+                if (lazy_types_k.empty()) lazy_types_k = { type_k };
+                if (lazy_types_v.empty()) lazy_types_v = { type_v };
+            }
+        } else {
+            // one list for both roles
+            lazy_types_k = llama_kv_cache_parse_ladder(lazy_env);
+            lazy_types_v = lazy_types_k;
+        }
+
+        // zip the role lists, padding the shorter one with its last type
+        if (!bad && lazy_stages.empty()) {
+            if (lazy_types_k.empty() || lazy_types_v.empty()) {
+                bad = true;
+            } else {
+                const size_t n_stage = std::max(lazy_types_k.size(), lazy_types_v.size());
+                for (size_t i = 0; i < n_stage; ++i) {
+                    const ggml_type tk = i < lazy_types_k.size() ? lazy_types_k[i] : lazy_types_k.back();
+                    const ggml_type tv = i < lazy_types_v.size() ? lazy_types_v[i] : lazy_types_v.back();
+                    lazy_stages.emplace_back(tk, tv);
+                }
+            }
+        }
+
+        // K and V must be non-increasing, and the last stage must be the configured pair
+        if (!bad && lazy_stages.size() >= 2) {
+            if (lazy_stages.back().first != type_k || lazy_stages.back().second != type_v) {
+                bad = true;
+            }
+            for (size_t i = 1; i < lazy_stages.size() && !bad; ++i) {
+                if (llama_kv_cache_is_lower_precision(lazy_stages[i].first,  lazy_stages[i - 1].first) ||
+                    llama_kv_cache_is_lower_precision(lazy_stages[i].second, lazy_stages[i - 1].second)) {
+                    bad = true;
+                }
+            }
+        } else {
+            bad = true;
+        }
+
+        if (bad) {
+            LLAMA_LOG_WARN("%s: ignoring LLAMA_KV_CACHE_LAZY_QUANT=%s: expected at least 2 stages with non-increasing K/V, the last one equal to %s/%s\n",
+                    __func__, lazy_env, ggml_type_name(type_k), ggml_type_name(type_v));
+            lazy_stages.clear();
+        }
+    }
+
+    bool lazy_quant = lazy_enable && !lazy_stages.empty() && !v_trans && n_stream == 1 && other == nullptr && !hparams.no_alloc;
+
+    if (lazy_quant) {
+        // each rung is carved from the same pool, so a rung can spend the bytes the
+        // other role leaves unused instead of wasting them
+        const uint32_t n_pad_lazy = 256u;
+        const size_t   lazy_align = 256;
+        const bool     has_v      = !hparams.is_mla();
+
+        // only the layers this cache really stores K/V for: a hybrid arch (KDA +
+        // MLA here) has layers with no kv heads at all, their K and V row size is
+        // 0 and the rung sizing below would divide by zero on them
+        std::vector<uint32_t> lazy_layers;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (!hparams.has_kv(il)) {
+                continue;
+            }
+            if (filter && !filter(il)) {
+                continue;
+            }
+            if (hparams.n_embd_k_gqa(il) + (has_v ? hparams.n_embd_v_gqa(il) : 0) == 0) {
+                continue;
+            }
+            lazy_layers.push_back(il);
+        }
+
+        // bytes of the pool of one layer: final K + final V at the configured cell count
+        auto lazy_pool_bytes = [&](uint32_t il) -> size_t {
+            const size_t rk = ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
+            const size_t rv = has_v ? ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) : 0;
+            return ((size_t) target.size*rk + lazy_align - 1)/lazy_align*lazy_align + (size_t) target.size*rv;
+        };
+
+        uint32_t prev_size = 0;
+        std::string ladder_str;
+        for (const auto & stage : lazy_stages) {
+            const ggml_type tk = stage.first;
+            const ggml_type tv = stage.second;
+
+            // largest shared cell count whose K and V regions fit the pool of every layer
+            uint32_t size = std::numeric_limits<uint32_t>::max();
+
+            for (uint32_t il : lazy_layers) {
+                const size_t rk = ggml_row_size(tk, hparams.n_embd_k_gqa(il));
+                const size_t rv = has_v ? ggml_row_size(tv, hparams.n_embd_v_gqa(il)) : 0;
+                const size_t pool = lazy_pool_bytes(il);
+
+                uint32_t cur = (uint32_t) (pool / (rk + rv));
+                cur = (cur / n_pad_lazy) * n_pad_lazy;
+
+                // the K region is aligned before V starts, so the raw ratio can overshoot
+                while (cur > 0 && ((size_t) cur*rk + lazy_align - 1)/lazy_align*lazy_align + (size_t) cur*rv > pool) {
+                    cur -= n_pad_lazy;
+                }
+
+                size = std::min(size, cur);
+            }
+
+            // the pool always holds at least the configured cells, so never exceed them
+            size = std::min(size, target.size);
+
+            if (size == 0 || size == std::numeric_limits<uint32_t>::max()) {
+                LLAMA_LOG_WARN("%s: invalid lazy stage k=%s v=%s (%u cells), disabling lazy quantization\n",
+                        __func__, ggml_type_name(tk), ggml_type_name(tv), size);
+                lazy_ladder.clear();
+                break;
+            }
+
+            if (size <= prev_size) {
+                // the previous stage already holds this many cells, so this one only loses precision
+                LLAMA_LOG_WARN("%s: skipping lazy stage k=%s v=%s (%u cells, no capacity gain)\n",
+                        __func__, ggml_type_name(tk), ggml_type_name(tv), size);
+                continue;
+            }
+
+            prev_size = size;
+            lazy_ladder.push_back({ size, tk, tv, 0, 0 });
+            ladder_str += " k=" + std::string(ggml_type_name(tk)) + ",v=" + std::string(ggml_type_name(tv)) + "(" + std::to_string(size) + ")";
+        }
+
+        if (lazy_ladder.size() < 2 || lazy_ladder.back().type_k != type_k || lazy_ladder.back().type_v != type_v) {
+            lazy_quant = false;
+            lazy_ladder.clear();
+        } else {
+            // the last rung is the configured allocation exactly, padding aside
+            lazy_ladder.back().size   = target.size;
+
+            kv_size = lazy_ladder.front().size;
+
+            LLAMA_LOG_INFO("%s: lazy KV quantization enabled:%s\n", __func__, ladder_str.c_str());
+        }
+    }
+
+    // a small cache (SWA) has no rung that can hold a batch before the first, so the
+    // ladder would advance on the first prefill. pin the whole cache at the first rung.
+    if (lazy_quant && lazy_min_rung_cells > 0 && lazy_ladder.front().size < lazy_min_rung_cells) {
+        const uint32_t size = target.size;
+
+        type_k = lazy_ladder.front().type_k;
+        type_v = lazy_ladder.front().type_v;
+
+        target  = { size, type_k, type_v, 0, 0 };
+        kv_size = size;
+
+        lazy_ladder.clear();
+        lazy_quant = false;
+
+        LLAMA_LOG_INFO("%s: lazy KV quantization: keeping %u cells at %s/%s\n",
+                __func__, size, ggml_type_name(type_k), ggml_type_name(type_v));
+    }
+
+    current = lazy_quant ? lazy_ladder.front() : cache_format{ kv_size, type_k, type_v, 0, 0 };
+
     const uint32_t n_layer = hparams.n_layer_all;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
@@ -114,7 +471,8 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t(2u*(lazy_quant ? (uint32_t) lazy_ladder.size() : 1u)*(1 + n_stream)*n_layer*ggml_tensor_overhead() +
+                                               (lazy_quant ? size_t(n_layer)*ggml_tensor_overhead() : 0)),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -230,23 +588,83 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * k_target = nullptr;
+        ggml_tensor * v_target = nullptr;
 
-        has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
-        has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+        if (!lazy_quant) {
+            k_target = has_k ? ggml_new_tensor_3d(ctx, target.type_k, n_embd_k_gqa, target.size, n_stream) : nullptr;
+            v_target = has_v ? ggml_new_tensor_3d(ctx, target.type_v, n_embd_v_gqa, target.size, n_stream) : nullptr;
+        }
 
-        std::vector<ggml_tensor *> k_stream;
-        std::vector<ggml_tensor *> v_stream;
+        // a lazy ladder carves every rung out of one pool, so a rung can spend the
+        // bytes the other role leaves unused instead of wasting them
+        ggml_tensor * lazy_pool = nullptr;
+        if (lazy_quant) {
+            const size_t row_fk = ggml_row_size(target.type_k, n_embd_k_gqa);
+            const size_t row_fv = has_v ? ggml_row_size(target.type_v, n_embd_v_gqa) : 0;
+            const size_t pool_bytes = ((size_t) target.size*row_fk + 255)/256*256 + (size_t) target.size*row_fv;
 
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            lazy_pool = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) pool_bytes);
+            ggml_format_name(lazy_pool, "cache_%skv_l%d_pool", name_tag, il);
+        }
+
+        // one view per lazy rung: the front is the overlay, the back is the target
+        const uint32_t n_step = lazy_quant ? (uint32_t) lazy_ladder.size() : 1;
+
+        std::vector<ggml_tensor *> k_step;
+        std::vector<ggml_tensor *> v_step;
+        std::vector<std::vector<ggml_tensor *>> k_stream_step;
+        std::vector<std::vector<ggml_tensor *>> v_stream_step;
+
+        for (uint32_t i = 0; i < n_step; ++i) {
+            const cache_format & f = lazy_quant ? lazy_ladder[i] : target;
+
+            ggml_tensor * ki = k_target;
+            ggml_tensor * vi = v_target;
+
+            if (lazy_quant) {
+                const size_t row_k = ggml_row_size(f.type_k, n_embd_k_gqa);
+                const size_t row_v = has_v ? ggml_row_size(f.type_v, n_embd_v_gqa) : 0;
+                const size_t k_bytes = (size_t) f.size*row_k;
+                const size_t v_off = ((k_bytes + 255)/256)*256;
+
+                GGML_ASSERT(v_off + (size_t) f.size*row_v <= ggml_nbytes(lazy_pool));
+
+                ki = has_k ? llama_kv_cache_view_as_3d(ctx, lazy_pool, f.type_k, n_embd_k_gqa, f.size, n_stream, 0) : nullptr;
+                vi = has_v ? llama_kv_cache_view_as_3d(ctx, lazy_pool, f.type_v, n_embd_v_gqa, f.size, n_stream, v_off) : nullptr;
+
+                has_k && ggml_format_name(ki, "cache_%sk_l%d_rung%u", name_tag, il, i);
+                has_v && ggml_format_name(vi, "cache_%sv_l%d_rung%u", name_tag, il, i);
+            }
+
+            std::vector<ggml_tensor *> k_stream;
+            std::vector<ggml_tensor *> v_stream;
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                k_stream.push_back(has_k ? ggml_view_2d(ctx, ki, n_embd_k_gqa, f.size, ki->nb[1], s*ki->nb[2]) : nullptr);
+                v_stream.push_back(has_v ? ggml_view_2d(ctx, vi, n_embd_v_gqa, f.size, vi->nb[1], s*vi->nb[2]) : nullptr);
+            }
+
+            k_step.push_back(ki);
+            v_step.push_back(vi);
+            k_stream_step.push_back(std::move(k_stream));
+            v_stream_step.push_back(std::move(v_stream));
+        }
+
+        if (lazy_quant) {
+            k_target = k_step.back();
+            v_target = v_step.back();
         }
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        layers.push_back({ il,
+                k_step.front(), v_step.front(),
+                model.layers[il].k_cache_s, model.layers[il].v_cache_s,
+                k_target, v_target,
+                k_stream_step.front(), v_stream_step.front(),
+                nullptr, nullptr, // k_rot/v_rot are filled by init_rotation
+                k_stream_step.back(), v_stream_step.back(),
+                k_step, v_step, k_stream_step, v_stream_step, });
     }
 
     if (reuse) {
@@ -283,20 +701,21 @@ llama_kv_cache::llama_kv_cache(
     {
         const size_t memory_size_k = size_k_bytes();
         const size_t memory_size_v = size_v_bytes();
+        const ggml_type type_k_cur = layers.empty() ? type_k : layers[0].k->type;
+        const ggml_type type_v_cur = layers.empty() || !layers[0].v ? type_v : layers[0].v->type;
 
         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
                 (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
-                ggml_type_name(type_k), (float)memory_size_k / (1024.0f * 1024.0f),
-                ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
+                ggml_type_name(type_k_cur), (float)memory_size_k / (1024.0f * 1024.0f),
+                ggml_type_name(type_v_cur), (float)memory_size_v / (1024.0f * 1024.0f));
     }
 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         n_embd_head_k_all = other->n_embd_head_k_all;
         n_embd_head_v_all = other->n_embd_head_v_all;
-
-        n_rot_k = other->n_rot_k;
-        n_rot_v = other->n_rot_v;
+        current.n_rot_k = target.n_rot_k = other->current.n_rot_k;
+        current.n_rot_v = target.n_rot_v = other->current.n_rot_v;
     } else {
         // two knobs turn the same thing off: the environment variable, for the whole process, and
         //   the model setting, for the contexts of one model - see llama_model_set_attn_rot
@@ -308,47 +727,62 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
-        bool attn_rot_k =
-            !attn_rot_disable &&
-            n_embd_head_k_all > 0 &&
-            ggml_is_quantized(type_k) &&
-            hparams.n_embd_head_k() % 64 == 0;
+        // Lightning indexers require rotation even with an F16 cache.
+        const bool indexer_rot =
+            (model.arch == LLM_ARCH_DEEPSEEK32 || model.arch == LLM_ARCH_DEEPSEEK4 ||
+             model.arch == LLM_ARCH_GLM_DSA || model.arch == LLM_ARCH_DOTS3NOTE) &&
+            hparams.n_embd_head_k_full == hparams.indexer_head_size;
 
-        // always create Hadamard rotation tensors for lightning indexer keys
-        if (model.lid_k_hdmd() && hparams.n_embd_head_k_full == hparams.indexer_head_size) {
-            attn_rot_k = true;
+        // a lazy cache rotates every rung the same way, so build the rung formats first
+        std::vector<cache_format *> rot_formats;
+        if (lazy_quant) {
+            for (auto & f : lazy_ladder) {
+                rot_formats.push_back(&f);
+            }
+        } else {
+            rot_formats = { &current, &target };
         }
 
-        const bool attn_rot_v =
-            !attn_rot_disable &&
-            n_embd_head_v_all > 0 &&
-            ggml_is_quantized(type_v) &&
-            hparams.n_embd_head_v() % 64 == 0;
-
-        if (attn_rot_k) {
-            n_rot_k = 64;
-
-            // TODO: investigate if using the smallest rotation matrix is beneficial also for K (similar as for V)
-            // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4141323088
-            while (n_embd_head_k_all % (2*n_rot_k) == 0) {
-                n_rot_k *= 2;
+        for (auto * format : rot_formats) {
+            if (indexer_rot || (!attn_rot_disable && n_embd_head_k_all > 0 &&
+                    ggml_is_quantized(format->type_k) && hparams.n_embd_head_k() % 64 == 0)) {
+                // K uses the largest power of two that divides the head size.
+                uint32_t nrot = 64;
+                while (n_embd_head_k_all % (2*nrot) == 0) {
+                    nrot *= 2;
+                }
+                format->n_rot_k = nrot;
+            }
+            if (!attn_rot_disable && n_embd_head_v_all > 0 &&
+                    ggml_is_quantized(format->type_v) && hparams.n_embd_head_v() % 64 == 0) {
+                format->n_rot_v = 64;
             }
         }
-        if (attn_rot_v) {
-            n_rot_v = 64;
-            // using smaller rotation matrices for V seems beneficial
-            // ref: https://github.com/ggml-org/llama.cpp/pull/21038#issuecomment-4146397570
-            //while (hparams.n_embd_head_v() % (2*n_rot_v) == 0) {
-            //    n_rot_v *= 2;
-            //}
+
+        // one rotation tensor per layer serves every rung, so all rungs share the target's n_rot
+        if (lazy_quant && !rot_formats.empty()) {
+            for (auto * format : rot_formats) {
+                format->n_rot_k = rot_formats.back()->n_rot_k;
+                format->n_rot_v = rot_formats.back()->n_rot_v;
+            }
         }
     }
 
-    LLAMA_LOG_INFO("%s: n_rot_k = %u, n_embd_head_k_all = %d\n", __func__, n_rot_k, n_embd_head_k_all);
-    LLAMA_LOG_INFO("%s: n_rot_v = %u, n_embd_head_k_all = %d\n", __func__, n_rot_v, n_embd_head_v_all);
+    // the ladder starts at the overlay and ends at the target; keep the active rung in current
+    if (lazy_quant) {
+        current = lazy_ladder.front();
+        target  = lazy_ladder.back();
+    }
+
+    has_lazy_ladder = lazy_quant;
+    lazy_step       = 0;
+
+    LLAMA_LOG_INFO("%s: n_rot_k = %u, n_embd_head_k_all = %d\n", __func__, current.n_rot_k, n_embd_head_k_all);
+    LLAMA_LOG_INFO("%s: n_rot_v = %u, n_embd_head_v_all = %d\n", __func__, current.n_rot_v, n_embd_head_v_all);
 
     // pre-compute the haramard matrices and keep them in host memory
-    if (n_rot_k || n_rot_v) {
+    // TODO: in the future, we can make copies in the backend buffers to avoid host -> device transfers
+    if (target.n_rot_k || target.n_rot_v) {
         for (int64_t n = 64; n <= std::max(n_embd_head_k_all, n_embd_head_v_all); n *= 2) {
             attn_rot_hadamard[n] = std::vector<float>(n*n);
 
@@ -374,14 +808,14 @@ llama_kv_cache::llama_kv_cache(
 }
 
 void llama_kv_cache::init_rotation(const char * name_tag) {
-    if (!(n_rot_k || n_rot_v) || layers.empty()) {
+    if (!(current.n_rot_k || current.n_rot_v) || layers.empty()) {
         return;
     }
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
     for (auto & layer : layers) {
         for (bool is_k : { true, false }) {
-            const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
+            const uint32_t n_rot = is_k ? current.n_rot_k : current.n_rot_v;
             auto * cache = is_k ? layer.k : layer.v;
             if (!n_rot || !cache) {
                 continue;
@@ -422,6 +856,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 }
 
 void llama_kv_cache::clear(bool data) {
+    lazy_quant_pending = false;
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -782,7 +1217,161 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
     return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
 }
 
+static void llama_kv_cache_convert(
+        llama_io_tensor_converter & converter,
+        ggml_tensor * src,
+        ggml_tensor * dst,
+        int64_t n_rows,
+        uint32_t n_rot,
+        const uint8_t * src_host = nullptr) {
+    GGML_ASSERT(src->ne[0] == dst->ne[0]);
+    GGML_ASSERT(src->ne[2] == 1 && dst->ne[2] == 1);
+    GGML_ASSERT(src->ne[3] == 1 && dst->ne[3] == 1);
+    GGML_ASSERT(n_rows <= src->ne[1]);
+
+    const size_t src_row_size = ggml_row_size(src->type, src->ne[0]);
+    const size_t dst_row_size = ggml_row_size(dst->type, dst->ne[0]);
+    // The views overlap. Forward conversion must not overwrite unread rows.
+    GGML_ASSERT(dst_row_size <= src_row_size);
+    const int64_t chunk_rows = 256;
+    std::vector<uint8_t> data;
+
+    if (!src_host) {
+        data.resize(chunk_rows*src_row_size);
+    }
+
+    for (int64_t row = 0; row < n_rows; row += chunk_rows) {
+        const int64_t n = std::min(chunk_rows, n_rows - row);
+        const uint8_t * cur = src_host ? src_host + row*src_row_size : data.data();
+        if (!src_host) {
+            ggml_backend_tensor_get(src, data.data(), row*src_row_size, n*src_row_size);
+        }
+        converter.set_tensor(dst, cur, row*dst_row_size, n*src_row_size, { src->type, n_rot });
+    }
+
+    const size_t converted_size = n_rows*dst_row_size;
+    if (converted_size < ggml_nbytes(dst)) {
+        ggml_backend_tensor_memset(dst, 0, converted_size, ggml_nbytes(dst) - converted_size);
+    }
+}
+
+bool llama_kv_cache::try_lazy_quantize(llama_context * lctx) {
+    if (!get_has_lazy_quant()) {
+        return false;
+    }
+
+    const uint32_t next = lazy_step + 1;
+    GGML_ASSERT(next < lazy_ladder.size());
+
+    const cache_format & src = lazy_ladder[lazy_step];
+    const cache_format & dst = lazy_ladder[next];
+
+    const int64_t t_start = ggml_time_us();
+    const uint32_t n_rows = v_cells[0].used_max_p1();
+
+    if (lctx) {
+        lctx->synchronize();
+    }
+
+    llama_io_tensor_converter converter;
+    const uint32_t rot_k = src.n_rot_k == dst.n_rot_k ? 0 : dst.n_rot_k;
+    const uint32_t rot_v = src.n_rot_v == dst.n_rot_v ? 0 : dst.n_rot_v;
+    GGML_ASSERT(src.n_rot_k == dst.n_rot_k || src.n_rot_k == 0);
+    GGML_ASSERT(src.n_rot_v == dst.n_rot_v || src.n_rot_v == 0);
+
+    std::vector<uint8_t> staged_v;
+
+    for (auto & layer : layers) {
+        // when the next rung gives K more room, its new region overlaps the current
+        // V region: stage V on the host so the K conversion cannot clobber it
+        const bool stage_v = layer.v && ggml_nbytes(layer.k_step[next]) > ggml_nbytes(layer.k);
+        if (stage_v) {
+            const size_t src_row_size = ggml_row_size(layer.v->type, layer.v->ne[0]);
+            staged_v.resize((size_t) n_rows*src_row_size);
+            ggml_backend_tensor_get(layer.v, staged_v.data(), 0, (size_t) n_rows*src_row_size);
+        }
+
+        llama_kv_cache_convert(converter, layer.k, layer.k_step[next], n_rows, rot_k);
+        if (layer.v) {
+            llama_kv_cache_convert(converter, layer.v, layer.v_step[next], n_rows, rot_v, stage_v ? staged_v.data() : nullptr);
+        }
+
+        layer.k = layer.k_step[next];
+        layer.v = layer.v_step[next];
+
+        layer.k_stream = layer.k_stream_step[next];
+        layer.v_stream = layer.v_stream_step[next];
+    }
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        const llama_kv_cells cells = v_cells[s].cp(0, v_cells[s].size());
+
+        v_cells[s].resize(dst.size);
+        v_cells[s].set(0, cells);
+    }
+
+    lazy_step = next;
+    current   = dst;
+    lazy_quant_pending = false;
+
+    LLAMA_LOG_INFO("%s: converted %u populated cells (k %s -> %s, v %s -> %s), expanded %u to %u in %.2f ms\n",
+            __func__, n_rows, ggml_type_name(src.type_k), ggml_type_name(dst.type_k),
+            ggml_type_name(src.type_v), ggml_type_name(dst.type_v),
+            src.size, dst.size, (ggml_time_us() - t_start)/1000.0);
+
+    return true;
+}
+
+bool llama_kv_cache::get_has_lazy_quant() const {
+    return current.size != target.size;
+}
+
+bool llama_kv_cache::can_reset_lazy_quant() const {
+    return has_lazy_ladder;
+}
+
+bool llama_kv_cache::reset_lazy_quant() {
+    if (!has_lazy_ladder) {
+        return false;
+    }
+
+    // the downshift cannot be undone, so only an empty cache can go back
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (v_cells[s].get_used() != 0) {
+            return false;
+        }
+    }
+
+    lazy_step = 0;
+    current   = lazy_ladder.front();
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        v_cells[s].resize(current.size);
+        v_heads[s] = 0;
+    }
+
+    for (auto & layer : layers) {
+        layer.k = layer.k_step.front();
+        layer.v = layer.v_step.front();
+
+        layer.k_stream = layer.k_stream_step.front();
+        layer.v_stream = layer.v_stream_step.front();
+    }
+
+    lazy_quant_pending = false;
+
+    LLAMA_LOG_INFO("%s: reset the lazy KV cache to %s (%u cells)\n",
+            __func__, ggml_type_name(current.type_k), current.size);
+
+    return true;
+}
+
+bool llama_kv_cache::get_needs_lazy_quant() const {
+    return get_has_lazy_quant() && lazy_quant_pending;
+}
+
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+    lazy_quant_pending = false;
     llama_kv_cache::slot_info_vec_t res;
 
     struct state_t {
@@ -842,6 +1431,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     }
 
     if (!success) {
+        lazy_quant_pending = get_has_lazy_quant();
         return {};
     }
 
@@ -1258,6 +1848,10 @@ uint32_t llama_kv_cache::get_size() const {
     return cells.size();
 }
 
+uint32_t llama_kv_cache::get_size_target() const {
+    return target.size;
+}
+
 uint32_t llama_kv_cache::get_n_seq_max() const {
     return n_seq_max;
 }
@@ -1422,12 +2016,12 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
-ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, bool use_target) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * k = layers[ikv].k;
+    auto * k = use_target ? layers[ikv].k_target : layers[ikv].k;
 
-    const uint64_t kv_size      = get_size();
+    const uint64_t kv_size      = use_target ? get_size_target() : get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
@@ -1442,12 +2036,12 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
 }
 
-ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, bool use_target) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * v = layers[ikv].v;
+    auto * v = use_target ? layers[ikv].v_target : layers[ikv].v;
 
-    const uint64_t kv_size      = get_size();
+    const uint64_t kv_size      = use_target ? get_size_target() : get_size();
     const uint64_t n_embd_v_gqa = v->ne[0];
 
     // [TAG_V_CACHE_VARIABLE]
@@ -2386,6 +2980,10 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    state_write_range(io, seq_id, -1, -1, flags);
+}
+
+void llama_kv_cache::state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2413,6 +3011,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
             add_cell = add_cell && !cells.is_empty(i);
             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
+            add_cell = add_cell && (pos_begin < 0 || cells.pos_get(i) >= pos_begin);
+            add_cell = add_cell && (pos_end   < 0 || cells.pos_get(i) <  pos_end);
 
             // check the cell is not SWA-masked
             if (add_cell && seq_id != -1) {
@@ -2458,7 +3058,14 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
+    state_read_sinfo(io, seq_id, flags, nullptr, nullptr, false);
+}
+
+void llama_kv_cache::state_read_range(llama_io_read_i & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags) {
+    GGML_UNUSED(pos_begin);
+    GGML_UNUSED(pos_end);
+
+    state_read_sinfo(io, seq_id, flags, nullptr, nullptr, true);
 }
 
 void llama_kv_cache::state_read_sinfo(
@@ -2466,7 +3073,8 @@ void llama_kv_cache::state_read_sinfo(
            llama_seq_id   seq_id,
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
-const slot_info_vec_t *   sinfos_in) {
+const slot_info_vec_t *   sinfos_in,
+                   bool   merge) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2513,10 +3121,14 @@ const slot_info_vec_t *   sinfos_in) {
 
         const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
 
+        while (get_has_lazy_quant() && cell_count > v_cells[strm].size()) {
+            try_lazy_quantize(nullptr);
+        }
+
         slot_info sinfo;
 
         bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr, merge);
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
@@ -2576,8 +3188,8 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
     io.write(&v_trans, sizeof(v_trans));
     io.write(&n_layer, sizeof(n_layer));
-    io.write(&n_rot_k, sizeof(n_rot_k));
-    io.write(&n_rot_v, sizeof(n_rot_v));
+    io.write(&current.n_rot_k, sizeof(current.n_rot_k));
+    io.write(&current.n_rot_v, sizeof(current.n_rot_v));
 
     // Iterate and write all the keys first, each row is a cell
     // Get whole range at a time
@@ -2669,7 +3281,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in) {
+bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in, bool merge) {
     auto & cells = v_cells[strm];
     auto & head  = v_heads[strm];
 
@@ -2680,7 +3292,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
-        seq_rm(dest_seq_id, -1, -1);
+        if (!merge) {
+            seq_rm(dest_seq_id, -1, -1);
+        }
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -2752,6 +3366,10 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             for (uint32_t i = 0; i < cell_count; ++i) {
                 const uint32_t idx = sinfo.idxs[0][i];
 
+                if (get_has_lazy_quant() && idx >= cells.size()) {
+                    try_lazy_quantize(nullptr);
+                }
+
                 if (idx >= cells.size() || !cells.is_empty(idx)) {
                     LLAMA_LOG_ERROR("%s: cell %u of the mirrored slot layout is not free\n", __func__, idx);
                     return false;
@@ -2759,6 +3377,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             }
         } else {
             sinfo = find_slot(ubatch, false);
+            if (sinfo.empty() && try_lazy_quantize(nullptr)) {
+                sinfo = find_slot(ubatch, false);
+            }
             if (sinfo.empty()) {
                 LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
                 return false;
@@ -2847,6 +3468,30 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     return true;
 }
 
+static bool llama_kv_cache_read_conversion(int32_t src_type, uint32_t src_rot, ggml_tensor * dst, uint32_t dst_rot, llama_io_tensor_conversion & conversion) {
+    if (src_type == dst->type && src_rot == dst_rot) {
+        conversion = {};
+        return true;
+    }
+
+    // snapshots can come from a more precise rung of the lazy ladder
+    // (f16 -> q8_0 -> q4_0); conversion goes through host floats
+    const ggml_type type_src = (ggml_type) src_type;
+    if (!llama_kv_cache_is_lazy_type(type_src) || !llama_kv_cache_is_lazy_type(dst->type)) {
+        return false;
+    }
+
+    // only a downshift, an upgrade already lost precision
+    const int64_t src_num = (int64_t) ggml_type_size(type_src) * ggml_blck_size(dst->type);
+    const int64_t dst_num = (int64_t) ggml_type_size(dst->type) * ggml_blck_size(type_src);
+    if (src_num < dst_num || (src_rot != 0 && src_rot != dst_rot)) {
+        return false;
+    }
+
+    conversion = { type_src, src_rot == dst_rot ? 0 : dst_rot };
+    return true;
+}
+
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
     auto & cells = v_cells[strm];
 
@@ -2870,13 +3515,13 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
     uint32_t v_trans;
     uint32_t n_layer;
-    uint32_t n_rot_k_ref;
-    uint32_t n_rot_v_ref;
+    uint32_t n_rot_k;
+    uint32_t n_rot_v;
 
     io.read(&v_trans, sizeof(v_trans));
     io.read(&n_layer, sizeof(n_layer));
-    io.read(&n_rot_k_ref, sizeof(n_rot_k_ref));
-    io.read(&n_rot_v_ref, sizeof(n_rot_v_ref));
+    io.read(&n_rot_k, sizeof(n_rot_k));
+    io.read(&n_rot_v, sizeof(n_rot_v));
 
     if (n_layer != layers.size()) {
         LLAMA_LOG_ERROR("%s: mismatched layer count (%u instead of %u)\n", __func__, n_layer, (uint32_t) layers.size());
@@ -2893,17 +3538,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
-    if (n_rot_k_ref != n_rot_k) {
-        LLAMA_LOG_ERROR("%s: incompatible key rotation (%u instead of %u)\n", __func__, n_rot_k_ref, n_rot_k);
-        return false;
-    }
-
-    if (n_rot_v_ref != n_rot_v) {
-        LLAMA_LOG_ERROR("%s: incompatible value rotation (%u instead of %u)\n", __func__, n_rot_v_ref, n_rot_v);
-        return false;
-    }
-
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
+    int32_t k_type_ref = -1;
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
@@ -2914,23 +3550,43 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         // Read type of key
         int32_t k_type_i_ref;
         io.read(&k_type_i_ref, sizeof(k_type_i_ref));
+        k_type_ref = k_type_i_ref;
+
+        // a snapshot can be at any stage; advance the cache until its type matches
+        // the serialized one, so the read never has to upgrade precision
+        if (get_has_lazy_quant() && (int32_t) current.type_k != k_type_i_ref) {
+            for (uint32_t i = lazy_step + 1; i < lazy_ladder.size(); ++i) {
+                if ((int32_t) lazy_ladder[i].type_k != k_type_i_ref) {
+                    continue;
+                }
+
+                while (get_has_lazy_quant() && lazy_step < i) {
+                    try_lazy_quantize(nullptr);
+                }
+                break;
+            }
+
+            k = layer.k_stream[strm];
+        }
+
         const int32_t k_type_i = (int32_t) k->type;
-        if (k_type_i != k_type_i_ref) {
-            LLAMA_LOG_ERROR("%s: mismatched key type (%d != %d, layer %d)\n", __func__, k_type_i, k_type_i_ref, il);
+        llama_io_tensor_conversion conversion;
+        if (!llama_kv_cache_read_conversion(k_type_i_ref, n_rot_k, k, current.n_rot_k, conversion)) {
+            LLAMA_LOG_ERROR("%s: incompatible key format (type %d, rotation %u -> type %d, rotation %u, layer %d)\n", __func__, k_type_i_ref, n_rot_k, k_type_i, current.n_rot_k, il);
             return false;
         }
 
         // Read row size of key
         uint64_t k_size_row_ref;
         io.read(&k_size_row_ref, sizeof(k_size_row_ref));
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = ggml_row_size((ggml_type) k_type_i_ref, n_embd_k_gqa);
         if (k_size_row != k_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
             return false;
         }
 
         for (const auto & r : runs) {
-            io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+            io.read_tensor(k, (size_t) r.from * k->nb[1], (size_t) (r.to - r.from) * k_size_row, conversion);
         }
     }
 
@@ -2948,23 +3604,45 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             // Read type of value
             int32_t v_type_i_ref;
             io.read(&v_type_i_ref, sizeof(v_type_i_ref));
+
+            // K and V can move independently: the K phase stops at the first
+            // stage with this K type, so advance on to the stage that also drops
+            // V to the serialized type
+            if (get_has_lazy_quant() && (int32_t) current.type_k == k_type_ref &&
+                    (int32_t) current.type_v != v_type_i_ref) {
+                for (uint32_t i = lazy_step + 1; i < lazy_ladder.size(); ++i) {
+                    if ((int32_t) lazy_ladder[i].type_k != k_type_ref ||
+                        (int32_t) lazy_ladder[i].type_v != v_type_i_ref) {
+                        continue;
+                    }
+
+                    while (get_has_lazy_quant() && lazy_step < i) {
+                        try_lazy_quantize(nullptr);
+                    }
+                    break;
+                }
+
+                v = layer.v_stream[strm];
+            }
+
             const int32_t v_type_i = (int32_t) v->type;
-            if (v_type_i != v_type_i_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
+            llama_io_tensor_conversion conversion;
+            if (!llama_kv_cache_read_conversion(v_type_i_ref, n_rot_v, v, current.n_rot_v, conversion)) {
+                LLAMA_LOG_ERROR("%s: incompatible value format (type %d, rotation %u -> type %d, rotation %u, layer %d)\n", __func__, v_type_i_ref, n_rot_v, v_type_i, current.n_rot_v, il);
                 return false;
             }
 
             // Read row size of value
             uint64_t v_size_row_ref;
             io.read(&v_size_row_ref, sizeof(v_size_row_ref));
-            const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            const size_t v_size_row = ggml_row_size((ggml_type) v_type_i_ref, n_embd_v_gqa);
             if (v_size_row != v_size_row_ref) {
                 LLAMA_LOG_ERROR("%s: mismatched value row size (%zu != %zu, layer %d)\n", __func__, v_size_row, (size_t) v_size_row_ref, il);
                 return false;
             }
 
             for (const auto & r : runs) {
-                io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
+                io.read_tensor(v, (size_t) r.from * v->nb[1], (size_t) (r.to - r.from) * v_size_row, conversion);
             }
         }
     } else {
@@ -2983,8 +3661,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             int32_t v_type_i_ref;
             io.read(&v_type_i_ref, sizeof(v_type_i_ref));
             const int32_t v_type_i = (int32_t) v->type;
-            if (v_type_i != v_type_i_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
+            if (v_type_i != v_type_i_ref || n_rot_v != current.n_rot_v) {
+                LLAMA_LOG_ERROR("%s: incompatible value format (type %d, rotation %u -> type %d, rotation %u, layer %d)\n", __func__, v_type_i_ref, n_rot_v, v_type_i, current.n_rot_v, il);
                 return false;
             }
 
@@ -3131,7 +3809,13 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+    // worst-case reserve: with lazy KV quantization the cache can still expand to its final
+    // format in flight (the downshift enlarges the cells, and every graph built after it is
+    // sized for the larger extent). Reserve against that final extent up front so the scheduler
+    // buffer never has to grow mid-session: a re-reserve after the downshift would otherwise
+    // allocate a bigger buffer exactly when the device is tight and OOM.
+    reserve = kv->get_has_lazy_quant();
+    n_kv = reserve ? kv->get_size_target() : kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
@@ -3221,11 +3905,15 @@ ggml_type llama_kv_cache_context::type_v() const {
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
-    return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+    return kv->get_k(ctx, il, n_kv, sinfos[i_cur], reserve);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_storage(int32_t il) const {
+    return kv->get_k_storage(il);
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
-    return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+    return kv->get_v(ctx, il, n_kv, sinfos[i_cur], reserve);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {

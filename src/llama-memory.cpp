@@ -151,3 +151,23 @@ std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem) {
 
     return std::vector<ggml_tensor *>(writer.tensors.begin(), writer.tensors.end());
 }
+
+void llama_memory_i::state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags) const {
+    GGML_UNUSED(io);
+    GGML_UNUSED(seq_id);
+    GGML_UNUSED(pos_begin);
+    GGML_UNUSED(pos_end);
+    GGML_UNUSED(flags);
+
+    throw std::runtime_error("state_write_range is not supported by this memory type");
+}
+
+void llama_memory_i::state_read_range(llama_io_read_i & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags) {
+    GGML_UNUSED(io);
+    GGML_UNUSED(seq_id);
+    GGML_UNUSED(pos_begin);
+    GGML_UNUSED(pos_end);
+    GGML_UNUSED(flags);
+
+    throw std::runtime_error("state_read_range is not supported by this memory type");
+}

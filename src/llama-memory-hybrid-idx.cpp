@@ -68,7 +68,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+            nullptr, filter_idx, nullptr, nullptr, "idx_", /* is_indexer */ false, /* lazy_enable */ false);
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -119,13 +119,17 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         // prepare the attention cache
         auto heads_attn = get_mem_attn()->prepare(ubatches);
         if (heads_attn.empty()) {
-            LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
+            if (!get_mem_attn()->get_has_lazy_quant()) {
+                LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
+            }
             return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
         // the indexer uses the attention cache's slot layout; a separate one can drift from it
         llama_kv_cache::slot_info_vec_t heads_idx;
         if (mem_idx) {
+            // the indexer keeps its full capacity, so it can always mirror the attention rung
+            GGML_ASSERT(mem_idx->get_size() >= get_mem_attn()->get_size());
             heads_idx = heads_attn;
         }
 
@@ -142,6 +146,23 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_full() {
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_memory_hybrid_idx_context>(this, lctx, optimize);
+}
+
+bool llama_memory_hybrid_idx::try_lazy_quantize(llama_context * lctx) {
+    // the indexer keeps one format and mirrors the attention cells, so only the attention runs the ladder
+    return llama_memory_hybrid::try_lazy_quantize(lctx);
+}
+
+bool llama_memory_hybrid_idx::get_has_lazy_quant() const {
+    return llama_memory_hybrid::get_has_lazy_quant();
+}
+
+bool llama_memory_hybrid_idx::can_reset_lazy_quant() const {
+    return llama_memory_hybrid::can_reset_lazy_quant();
+}
+
+bool llama_memory_hybrid_idx::reset_lazy_quant() {
+    return llama_memory_hybrid::reset_lazy_quant();
 }
 
 void llama_memory_hybrid_idx::clear(bool data) {
@@ -291,6 +312,24 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
 
         throw;
     }
+}
+
+void llama_memory_hybrid_idx::state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags) const {
+    // the indexer mirrors the attention cells, so a range state would leave it
+    // behind. an indexer with no layers carries no state, so it can be skipped.
+    if (mem_idx && !mem_idx->get_layer_ids().empty()) {
+        throw std::runtime_error("state_write_range is not supported with an indexer cache");
+    }
+
+    llama_memory_hybrid::state_write_range(io, seq_id, pos_begin, pos_end, flags);
+}
+
+void llama_memory_hybrid_idx::state_read_range(llama_io_read_i & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags) {
+    if (mem_idx && !mem_idx->get_layer_ids().empty()) {
+        throw std::runtime_error("state_read_range is not supported with an indexer cache");
+    }
+
+    llama_memory_hybrid::state_read_range(io, seq_id, pos_begin, pos_end, flags);
 }
 
 void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
