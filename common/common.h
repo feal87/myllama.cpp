@@ -479,6 +479,16 @@ struct lr_opt {
 
 struct ggml_opt_optimizer_params common_opt_lr_pars(void * userdata);
 
+// how a context can remove tokens from a sequence. AUTO probes the context at
+// load; the other values pin the answer and skip the probe
+enum common_context_seq_rm_type {
+    COMMON_CONTEXT_SEQ_RM_TYPE_NO           = 0, // seq_rm not supported (e.g. no memory module)
+    COMMON_CONTEXT_SEQ_RM_TYPE_PART         = 1, // can seq_rm partial sequences
+    COMMON_CONTEXT_SEQ_RM_TYPE_FULL         = 2, // can seq_rm full sequences only
+    COMMON_CONTEXT_SEQ_RM_TYPE_RS           = 3, // can seq_rm partial sequences, bounded by n_rs_seq
+    COMMON_CONTEXT_SEQ_RM_TYPE_AUTO         = 4, // probe the context
+};
+
 struct common_params {
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
@@ -501,6 +511,119 @@ struct common_params {
     float   yarn_beta_slow        = -1.0f; // YaRN high correction dim
     int32_t yarn_orig_ctx         =     0; // YaRN original context length
 
+    // number of hottest MoE experts to mlock in place per layer, based on observed
+    // router usage, ranked GLOBALLY across all layers (total slots = N x num_moe_layers,
+    // 0 = disabled). See --pin-hot-experts.
+    int32_t n_pin_hot_experts      =     0;
+    // hard cap in MiB on total memory locked by n_pin_hot_experts, across all layers
+    // combined (0 = unlimited, NOT recommended -- see --pin-hot-experts-budget-mib).
+    uint64_t n_pin_hot_experts_budget_mib = 0;
+    // with --load-mode dio, max layers sharing one disk decode-cache pool (0 = no
+    // limit, 1 = no pooling). See --pin-hot-experts-pool-layers.
+    int32_t n_pin_hot_experts_pool_layers = 6;
+    // print the periodic MoE expert-tier stats report (RAM pin tier + VRAM MoE
+    // tier: totals, hit rates, list churn, per-layer breakdown) every N seconds
+    // of evaluation (0 = only at teardown). Shared by --pin-hot-experts and
+    // --moe-expert-cache*. See --experts-stats-interval.
+    uint64_t n_experts_stats_interval = 5;
+    // halve all usage counts every N tokens (0 = disabled). See
+    // --pin-hot-experts-decay-tokens.
+    uint64_t n_pin_hot_experts_decay_tokens = 0;
+    // divide all usage counts by N at every prompt start (0 or 1 = keep them
+    // across prompts). See --pin-hot-experts-prompt-decay.
+    uint64_t n_pin_hot_experts_prompt_decay = 4;
+    // minimum usage count an expert must reach before --pin-hot-experts will
+    // mlock it (0 = any routed expert). A count is one decode token that routed
+    // the expert, halved every n_pin_hot_experts_decay_tokens, so with aging
+    // this reads as a minimum route count per decay window: scale it down for
+    // short decay, up when decay is disabled (lifetime counts). See
+    // --pin-hot-experts-min-count.
+    uint64_t n_pin_hot_experts_min_count = 8;
+    // decode-only MoE routing profile output in JSONL format (empty = disabled)
+    std::string expert_profile;
+    // base set of experts to keep permanently resident in the disk decode cache
+    // (--pin-experts-from-profile), derived from one or more --expert-profile exports
+    std::string pin_experts_from_profile;
+    // warm set of experts to prefill the remaining decode-cache slots with at
+    // load (--warm-experts-from-profile), same format as the base set
+    std::string warm_experts_from_profile;
+    // tool-conditioned base-expert template (--pin-experts-template)
+    std::string pin_experts_template;
+    // batch/prefill read-ahead (madvise WILLNEED / PrefetchVirtualMemory) of the
+    // MoE experts that were just routed but are neither pinned nor served from
+    // VRAM. Multi-token ubatches only: single-token decode is skipped (it reads
+    // the same pinned/VRAM-resident experts every token). Fully independent
+    // toggle: off by default; on its own (no pinning, no MoE cache) it still
+    // starts the hot-expert ranking engine. See --hot-experts-prefetch.
+    bool     hot_experts_prefetch  =    false;
+    // disk stage: multi-token ubatches smaller than this read only their routed
+    // experts instead of the whole slab. -1 = unset: fall back to
+    // LLAMA_DISK_STAGE_SPARSE_MAX, then 32. See --disk-stage-sparse-max.
+    int32_t  disk_stage_sparse_max =    -1;
+    // disk stage: drop the lowest fraction of the routed experts of a decode
+    // token when they would need a disk read (0 = off). Requires --load-mode dio.
+    // See --disk-stage-drop-fraction.
+    float    disk_stage_drop_fraction =  0.0f;
+    // disk stage: only drop an expert whose score is below this times the layer's
+    // highest routed score. See --disk-stage-drop-below-rel.
+    float    disk_stage_drop_below_rel = 0.5f;
+    // disk stage: hard ceiling on the score mass a single decode layer may
+    // perturb, as a fraction of that layer's routed score mass (0 = off). See
+    // --disk-stage-drop-max-mass.
+    float    disk_stage_drop_max_mass = 0.0f;
+    // disk stage: hard ceiling on the score mass a single decode token may
+    // perturb, as a fraction of the token's routed score mass (0 = off). See
+    // --disk-stage-drop-max-mass-token.
+    float    disk_stage_drop_max_mass_token = 0.0f;
+    // disk stage: substitution of a cold routed expert by a nearby resident one
+    // (pool = 0 = off). See --disk-stage-drop-substitute-rel/pool.
+    float    disk_stage_drop_substitute_rel  = 0.0f;
+    int32_t  disk_stage_drop_substitute_pool = 0;
+    // disk stage: measure and report the routed score distribution without
+    // dropping anything. See --disk-stage-drop-probe.
+    bool     disk_stage_drop_probe =     false;
+    // disk stage: on one layer fill in every N, do not apply the drop so the
+    // experts it would have removed are computed and the stored output-norm
+    // estimate can be scored against the truth (0 = off). Costs the skipped
+    // disk reads on those fills. See --disk-stage-drop-measure-every.
+    int32_t  disk_stage_drop_measure_every = 0;
+    // disk stage: rank the drop candidates by estimated real output impact
+    // (score * measured norm) instead of by score. See --disk-stage-drop-rank.
+    bool     disk_stage_drop_rank_real = true;
+    // disk stage: ceilings on the estimated real output mass the drop removes,
+    // per layer and per token (0 = off). See --disk-stage-drop-max-real-mass.
+    float    disk_stage_drop_max_real_mass = 0.0f;
+    float    disk_stage_drop_max_real_mass_token = 0.0f;
+    // disk stage: ceiling on the estimated routed output-vector perturb a layer
+    // may take from the drop (0 = off). See --disk-stage-drop-max-perturb.
+    float    disk_stage_drop_max_perturb = 0.0f;
+    // disk stage: per-layer governor target for the measured real drop impact
+    // (0 = off). See --disk-stage-drop-real-target.
+    float    disk_stage_drop_real_target = 0.0f;
+    // disk stage: dedicated mlocked L2 pool, in MiB, that survives prefill
+    // (0 = off). See --disk-stage-l2-permanent-mib.
+    uint64_t disk_stage_l2_permanent_mib = 0;
+    // disk stage: share of each L2 eviction pool held in the SLRU protected
+    // segment; the rest is probation (0 = pure recency LRU, 1 = everything
+    // protected). See --disk-stage-l2-slru-protected-frac.
+    float    disk_stage_l2_slru_protected_frac = 0.70f;
+
+    // GPU-resident cache for host-offloaded MoE experts, served from VRAM on
+    // decode (0 = disabled). See --moe-expert-cache*. Works with --pin-hot-experts
+    // off too: the shared routing ranking is then observed but nothing is mlock'd.
+    uint64_t n_moe_cache_budget_mib = 0;   // total device memory to reserve up-front for the cache, in MiB (0 = no cap)
+    int32_t  n_moe_cache_inserts    = 2;   // max expert uploads queued to the upload worker at once, across all cached layers
+    float    n_moe_cache_drift_percent = 0.0f; // rebuild the layout when it drifts more than this percent from the ideal composition (0 = disabled)
+    uint64_t n_moe_cache_decay_tokens = 0; // VRAM tier ranks by its own recent routing counts halved every N decode
+                                           // tokens, instead of the shared long-term ranking (0 = shared ranking)
+    uint64_t n_moe_cache_rebalance_tokens = 256; // content tokens between VRAM content rebalances (0 = default 256)
+
+    // decode-only promotion of host-resident dense weights into the VRAM the MoE
+    // cache reclaims from the prefill compute buffer. Comma-separated std::regex
+    // over model tensor names (e.g. "blk\\.\\d+\\.attn_output\\.weight,output\\.weight");
+    // empty = disabled. See --dense-vram-tensors
+    std::string dense_vram_tensors;
+
     // offload params
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
 
@@ -518,6 +641,10 @@ struct common_params {
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
+
+    int32_t ple_cache_mib = 64; // RAM budget for the lazy PLE row cache, 0 disables it
+
+    enum common_context_seq_rm_type seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_AUTO; // probe or pin the context's seq_rm capability
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -615,15 +742,13 @@ struct common_params {
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
+    bool sparse_attn       = false; // use the sparse attention indexer where the model provides one
     bool load_mtp          = false; // load MTP/NextN layers
 
     bool single_turn       = false; // single turn chat conversation
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
-
-    size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
-    float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
@@ -632,6 +757,7 @@ struct common_params {
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
+    bool mmproj_hot_swap = false;               // load the mmproj only for a multimodal prompt, freeing the MoE expert cache pool while it is resident
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
     int image_max_tokens = -1;
@@ -669,6 +795,9 @@ struct common_params {
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    int32_t cache_disk_max_mib  = -1;    // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+
+    std::string cache_disk_path;
 
     // llama-connect params
     bool        server_connect      = false;
@@ -1093,16 +1222,10 @@ private:
 // Context utils
 //
 
-enum common_context_seq_rm_type {
-    COMMON_CONTEXT_SEQ_RM_TYPE_NO           = 0, // seq_rm not supported (e.g. no memory module)
-    COMMON_CONTEXT_SEQ_RM_TYPE_PART         = 1, // can seq_rm partial sequences
-    COMMON_CONTEXT_SEQ_RM_TYPE_FULL         = 2, // can seq_rm full sequences only
-    COMMON_CONTEXT_SEQ_RM_TYPE_RS = 3, // can seq_rm partial sequences, bounded by n_rs_seq
-};
-
 // check if the llama_context can remove sequences
 // note: clears the memory of the context
-common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx);
+common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx,
+        common_context_seq_rm_type force = COMMON_CONTEXT_SEQ_RM_TYPE_AUTO);
 
 struct common_memory {
     llama_context * ctx_tgt = nullptr;
@@ -1373,12 +1496,29 @@ struct common_prompt_checkpoint {
     llama_pos pos_min;
     llama_pos pos_max;
 
+    // the request length that created this checkpoint and a fingerprint of its
+    // token prefix [0, n_tokens). A restore uses these to prove that the saved
+    // state covers the current request's tokens, so it may reuse a checkpoint
+    // whose pos_max reaches past the live cache's common prefix
+    int64_t  len_ctx     = -1;
+    uint64_t fingerprint = 0;
+
     common_state_data data_tgt;
     common_state_data data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
     std::vector<uint8_t> data_spec;
+
+    // slot checkpoint store: the blobs live in a record file, the data_* vectors stay empty
+    bool     on_disk  = false;
+    uint64_t disk_id  = 0;
+    uint64_t off_tgt  = 0;
+    uint64_t size_tgt = 0;
+    uint64_t off_dft  = 0;
+    uint64_t size_dft = 0;
+    uint64_t off_spec = 0;
+    uint64_t size_spec = 0;
 
     size_t size() const;
 
@@ -1389,6 +1529,10 @@ struct common_prompt_checkpoint {
             int64_t n_tokens,
             llama_pos pos_min,
             llama_pos pos_max);
+
+    // hash of a token prefix, used to verify that a checkpoint's saved state
+    // belongs to the request being restored
+    static uint64_t hash_tokens(const llama_token * toks, int64_t n);
 
     void update_tgt(
             llama_context * ctx,

@@ -1704,6 +1704,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--seq-rm-type"}, "TYPE",
+        "how the context removes tokens from a sequence (default: auto)\n"
+        "- auto: probe the context at load with a 2-token decode (exact, but reads the expert weights on a disk-backed model)\n"
+        "- no: no sequence removal, disables speculative decoding\n"
+        "- part: partial sequence removal is supported\n"
+        "- full: only full sequences can be removed, speculative decoding uses checkpoints\n"
+        "- rs: partial removal, bounded by n_rs_seq\n"
+        "a pinned value is not checked: if the context cannot honour it, removing tokens aborts",
+        [](common_params & params, const std::string & value) {
+            /**/ if (value == "auto") { params.seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_AUTO; }
+            else if (value == "no")   { params.seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;   }
+            else if (value == "part") { params.seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_PART; }
+            else if (value == "full") { params.seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_FULL; }
+            else if (value == "rs")   { params.seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_RS;   }
+            else { throw std::invalid_argument("invalid value"); }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -1712,6 +1730,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_ram_explicit = true;
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--cache-disk"}, "PATH",
+        "store slot context checkpoints in this directory and restore them after server restart, one checkpoint per prefill batch (set -b == -ub for one checkpoint per ubatch)",
+        [](common_params & params, const std::string & value) {
+            params.cache_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-max"}, "N",
+        string_format("set the maximum on-disk checkpoint store size in MiB (default: %d, -1 - no limit, 0 - disable)", params.cache_disk_max_mib),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("cache-disk-max must be -1 or non-negative");
+            }
+            params.cache_disk_max_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MAX").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
@@ -1723,7 +1758,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
-        "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",
+        "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires a prompt cache)",
         [](common_params & params, bool value) {
             params.cache_idle_slots = value;
         }
@@ -2613,6 +2648,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("MTMD_BACKEND_DEVICE")); // no LLAMA_ARG_ prefix for backward compatibility reason
     add_opt(common_arg(
+        {"--mmproj-hot-swap"},
+        {"--no-mmproj-hot-swap"},
+        "load the mmproj on demand and release the VRAM MoE expert cache pool while it is in use, so the two never hold device memory at the same time; requires --moe-expert-cache-budget-mib at least the mmproj worst-case device usage and --parallel 1",
+        [](common_params & params, bool value) {
+            params.mmproj_hot_swap = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_HOT_SWAP"));
+    add_opt(common_arg(
         {"--image", "--audio", "--video"}, "FILE",
         "path to an image, audio, or video file. use with multimodal models, use comma-separated values for multiple files\n",
         [](common_params & params, const std::string & value) {
@@ -2682,7 +2725,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "- mmap: memory-map model (if mmap disabled, slower load but may reduce pageouts if not using mlock)\n"
         "- mlock: force system to keep model in RAM rather than swapping or compressing\n"
         "- mmap+mlock: mmap + force system to keep model in RAM rather than swapping or compressing\n"
-        "- dio: use DirectIO if available\n",
+        "- dio: use DirectIO if available\n"
+        "- mmap+pin: mmap without mlock; only the N hottest MoE experts are mlocked at runtime (use with --pin-hot-experts)\n",
         [](common_params & params, const std::string & value) {
             /**/ if (value == "auto")       { params.load_mode = LLAMA_LOAD_MODE_AUTO;       }
             else if (value == "none")       { params.load_mode = LLAMA_LOAD_MODE_NONE;       }
@@ -2690,6 +2734,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else if (value == "mlock")      { params.load_mode = LLAMA_LOAD_MODE_MLOCK;      }
             else if (value == "mmap+mlock") { params.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK; }
             else if (value == "dio")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }
+            else if (value == "mmap+pin")   { params.load_mode = LLAMA_LOAD_MODE_MMAP_PIN;   }
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_LOAD_MODE"));
@@ -2697,15 +2742,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-lzm", "--lazy-mode"}, "MODE",
         "on-demand reading of certain tensors, for example per-layer embeddings (default: auto)\n"
         "- on: read the rows of such tensors from disk on demand instead of keeping them resident (requires mmap)\n"
+        "- on-direct: like on, but the arch reads the rows with explicit offset reads instead of demand paging the mmap (currently only the qwen4exp PLE table)\n"
         "- auto: on, but only for tensors larger than 4 GiB\n"
         "- off: always keep them resident",
         [](common_params & params, const std::string & value) {
             /**/ if (value == "on")   { params.lazy_mode = LLAMA_LAZY_MODE_ON;   }
+            else if (value == "on-direct") { params.lazy_mode = LLAMA_LAZY_MODE_DIRECT; }
             else if (value == "auto") { params.lazy_mode = LLAMA_LAZY_MODE_AUTO; }
             else if (value == "off")  { params.lazy_mode = LLAMA_LAZY_MODE_OFF;  }
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
+    add_opt(common_arg(
+        {"--ple-cache-mib"}, "N",
+        string_format(
+            "RAM budget, in MiB, for the lazy PLE row cache used by --lazy-mode on-direct\n"
+            "(default: %d, 0 disables it). The cache holds the most recently used PLE\n"
+            "table rows (quantized), so repeated n-grams are served from RAM instead of\n"
+            "read from disk. A few tens of MiB capture the working set of a typical\n"
+            "session",
+            params.ple_cache_mib
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --ple-cache-mib must be >= 0");
+            }
+            params.ple_cache_mib = value;
+        }
+    ).set_env("LLAMA_ARG_PLE_CACHE_MIB"));
     add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"
@@ -2761,27 +2825,6 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
-        {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
-        [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("invalid value");
-            }
-            params.moe_cache_size = (size_t) value*1024*1024;
-        }
-    ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
-    add_opt(common_arg(
-        {"--moe-cache-cpu-share"}, "F",
-        string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
-        [](common_params & params, const std::string & value) {
-            const float share = std::stof(value);
-            if (share < 0.0f || share > 1.0f) {
-                throw std::invalid_argument("invalid value");
-            }
-            params.moe_cache_cpu_share = share;
-        }
-    ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
-    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",
@@ -2792,6 +2835,616 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_DENSE_REGEX, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_N_CPU_FFN"));
+    add_opt(common_arg(
+        {"--pin-hot-experts"}, "N",
+        string_format(
+            "size the per-layer RAM expert set to the N most frequently used MoE experts\n"
+            "per layer: with --load-mode dio the experts are copied into the disk decode\n"
+            "cache (filled by the same unbuffered reader), otherwise the model is mmap'd\n"
+            "and their existing pages are mlock'd in place (no copy). Ranking is GLOBAL\n"
+            "across all layers (total slots = N x num_moe_layers), tracked dynamically\n"
+            "from actual router decisions. Only affects experts kept in host (CPU) memory\n"
+            "(default: %d, 0 = no pinning). With N = 0 the router observation still runs\n"
+            "when --hot-experts-prefetch or --moe-expert-cache* is on (they feed on the\n"
+            "same ranking); incompatible with a custom eval callback",
+            params.n_pin_hot_experts
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --pin-hot-experts must be >= 0");
+            }
+            params.n_pin_hot_experts = value;
+        }
+    ).set_env("LLAMA_ARG_PIN_HOTEXPERTS"));
+    add_opt(common_arg(
+        {"--pin-hot-experts-budget-mib"}, "N",
+        string_format(
+            "hard cap, in MiB, on the total memory of the per-layer RAM expert set across\n"
+            "ALL layers combined (default: %" PRIu64 ", 0 = unlimited). This is the mlock\n"
+            "budget without --load-mode dio, where mlock() faults pages into RAM as part\n"
+            "of locking them and leaving this unlimited on a large model/N can get the\n"
+            "process killed by the OOM killer instead of --pin-hot-experts simply having\n"
+            "no effect. With --load-mode dio it is the budget of the disk decode cache,\n"
+            "which is committed up front, so setting it is strongly recommended. Leave\n"
+            "enough headroom for the KV cache and compute buffers, e.g. total RAM minus\n"
+            "model size minus expected KV cache / activation memory",
+            params.n_pin_hot_experts_budget_mib
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --pin-hot-experts-budget-mib must be >= 0");
+            }
+            params.n_pin_hot_experts_budget_mib = (uint64_t) value;
+        }
+    ).set_env("LLAMA_ARG_PIN_HOTEXPERTS_BUDGET_MIB"));
+    add_opt(common_arg(
+        {"--pin-hot-experts-pool-layers"}, "N",
+        string_format(
+            "with --load-mode dio, max MoE layers sharing one disk decode-cache\n"
+            "pool (default: %d, 0 = no limit, 1 = no pooling). Layers in a\n"
+            "pool share resident experts, so a hot layer can borrow slots from\n"
+            "a cold one and raise the hit rate. The CPU mul_mat_id scans every\n"
+            "slot of the shared pool tensor, so a large pool adds fixed\n"
+            "per-layer work; smaller pools trade sharing for speed. 6 is a good\n"
+            "balance; sweep it if decode throughput matters",
+            params.n_pin_hot_experts_pool_layers
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --pin-hot-experts-pool-layers must be >= 0");
+            }
+            params.n_pin_hot_experts_pool_layers = value;
+        }
+    ).set_env("LLAMA_ARG_PIN_HOTEXPERTS_POOL_LAYERS"));
+    add_opt(common_arg(
+        {"--experts-stats-interval"}, "N",
+        string_format(
+            "print the periodic MoE expert-tier stats report (RAM pin tier + VRAM\n"
+            "MoE tier: totals, hit rates, list churn, per-layer breakdown) to stderr\n"
+            "every N seconds of evaluation (default: %" PRIu64 ", 0 = disabled -- a final\n"
+            "hot-expert summary is still printed when the context is destroyed)",
+            params.n_experts_stats_interval
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --experts-stats-interval must be >= 0");
+            }
+            params.n_experts_stats_interval = (uint64_t) value;
+        }
+    ).set_env("LLAMA_ARG_EXPERTS_STATS_INTERVAL"));
+    add_opt(common_arg(
+        {"--pin-hot-experts-decay-tokens"}, "N",
+        string_format(
+            "halve all hot-expert usage counts every N single-token decode tokens (prefill tokens\n"
+            "neither count nor age the ranking, so a big prefill cannot wipe or decay the pin set)\n"
+            "(default: %" PRIu64 ", 0 = disabled). With aging, the pin set tracks the RECENT routing mix\n"
+            "instead of letting experts that were hot at the start of a long session occupy slots after they\n"
+            "drifted cold. Roughly one decay per phase length of interest works well\n"
+            "(e.g. 4096-32768 for a coding session)",
+            params.n_pin_hot_experts_decay_tokens
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --pin-hot-experts-decay-tokens must be >= 0");
+            }
+            params.n_pin_hot_experts_decay_tokens = (uint64_t) value;
+        }
+    ).set_env("LLAMA_ARG_PIN_HOTEXPERTS_DECAY_TOKENS"));
+    add_opt(common_arg(
+        {"--pin-hot-experts-prompt-decay"}, "N",
+        string_format(
+            "divide all hot-expert usage counts by N every time a new prompt starts, so the pin set\n"
+            "re-converges on the new prompt's routing mix instead of carrying the previous prompt's\n"
+            "leaders (default: %" PRIu64 ", 0 or 1 = disabled). Same trade-off as the periodic\n"
+            "--pin-hot-experts-decay-tokens, but per prompt instead of per token budget: a large N\n"
+            "forgets the previous prompt almost completely (fast re-convergence, some churn early in\n"
+            "the new prompt), a small one keeps most of the previous prompt's heat\n"
+            "(useful with a fixed workload, e.g. the same tool loop every turn)",
+            params.n_pin_hot_experts_prompt_decay
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --pin-hot-experts-prompt-decay must be >= 0");
+            }
+            params.n_pin_hot_experts_prompt_decay = (uint64_t) value;
+        }
+    ).set_env("LLAMA_ARG_PIN_HOTEXPERTS_PROMPT_DECAY"));
+    add_opt(common_arg(
+        {"--pin-hot-experts-min-count"}, "N",
+        string_format(
+            "minimum usage count an expert needs before --pin-hot-experts will mlock it, so a\n"
+            "one-off route (count 1, pure routing noise) can never grab a slot or flip-flap the\n"
+            "pin set (default: %" PRIu64 ", 0 = pin any routed expert as soon as a slot is free).\n"
+            "Counts grow by one per decode token that routes the expert and are halved every\n"
+            "--pin-hot-experts-decay-tokens, so with aging this reads as a minimum route count\n"
+            "per decay window: scale it down for short decay and up when decay is disabled\n"
+            "(lifetime counts there, so genuinely hot experts carry much larger counts)",
+            params.n_pin_hot_experts_min_count
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --pin-hot-experts-min-count must be >= 0");
+            }
+            params.n_pin_hot_experts_min_count = (uint64_t) value;
+        }
+    ).set_env("LLAMA_ARG_PIN_HOTEXPERTS_MIN_COUNT"));
+    add_opt(common_arg(
+        {"--expert-profile"}, "FILE",
+        "write decode-only MoE expert usage profiles as JSONL (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.expert_profile = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--pin-experts-from-profile"}, "FILE",
+        "keep a base set of MoE experts permanently resident in the disk\n"
+        "decode cache (default: disabled). FILE is a base-expert set derived\n"
+        "from one or more --expert-profile exports: a required\n"
+        "'llama-expert-base v1' header line, then one '<layer> <expert>' pair\n"
+        "per line. With --load-mode dio the listed experts are read into the\n"
+        "decode cache at load and are never evicted by the hot-expert\n"
+        "promotion policy, so the RAM tier keeps a stable common set across\n"
+        "prompt switches. Requires --load-mode dio; the run refuses to start\n"
+        "when the set does not fit the configured cache budget",
+        [](common_params & params, const std::string & value) {
+            params.pin_experts_from_profile = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--pin-experts-template"}, "FILE",
+        "select permanently resident disk-cache experts from a tool-conditioned template\n"
+        "(default: disabled). The template starts with 'llama-expert-base-template v1',\n"
+        "then declares 'base FILE', named 'set NAME FILE' entries, a 'default NAME',\n"
+        "an optional 'fence SET' for Markdown fenced code blocks, and ordered\n"
+        "'tools NAME[,NAME...] SET' rules. A turn always starts on the default\n"
+        "set and switches to a mode set only when the model emits a matching\n"
+        "tool call while generating; a closed fence restores the prior mode.\n"
+        "Set files use the 'llama-expert-base v1' format; relative paths resolve from\n"
+        "FILE's directory. The first matching tool rule wins; otherwise the default set\n"
+        "is used. The base set stays resident in every mode. Requires --load-mode dio",
+        [](common_params & params, const std::string & value) {
+            params.pin_experts_template = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--warm-experts-from-profile"}, "FILE",
+        "prefill the remaining disk decode-cache slots at load from FILE\n"
+        "(default: disabled), so the RAM tier is full from the first token\n"
+        "instead of warming up over the first prompt. Same format as\n"
+        "--pin-experts-from-profile; experts already in the base set are\n"
+        "skipped. The warm experts are read with usage count 0 and are\n"
+        "evicted by the normal hot-expert policy as soon as the current\n"
+        "topic's experts heat up, so they never block a real resident.\n"
+        "Experts are spread as evenly as possible across the layers of each\n"
+        "decode-cache pool, up to capacity. Requires --load-mode dio",
+        [](common_params & params, const std::string & value) {
+            params.warm_experts_from_profile = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-sparse-max"}, "N",
+        "with --load-mode dio, read only the routed experts of a multi-token\n"
+        "ubatch smaller than N tokens instead of the whole layer slab. Small\n"
+        "ubatches route few experts, so the sparse read wins; large ones touch\n"
+        "almost every expert and the sequential slab read wins. N is compared\n"
+        "against the ubatch size, not the prompt length, so 0 always streams\n"
+        "the slab and a value above --ubatch-size always reads sparse. Default:\n"
+        "32, or LLAMA_DISK_STAGE_SPARSE_MAX when that is set",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --disk-stage-sparse-max must be >= 0");
+            }
+            params.disk_stage_sparse_max = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-fraction"}, "Q",
+        string_format(
+            "with --load-mode dio, drop the lowest Q fraction of the experts a\n"
+            "single-token decode layer routes, but only those that would need a\n"
+            "disk read (not in VRAM, not a filled RAM resident, not in the L2\n"
+            "pool) and whose score is below --disk-stage-drop-below-rel times the\n"
+            "layer's highest routed score. At most round(Q * n_expert_used) are\n"
+            "dropped, so Q caps the dropped fraction rather than forcing it. The\n"
+            "read, the L2 admission and the compute are skipped, and the\n"
+            "remaining experts are renormalized. Dropping waits until the decode\n"
+            "cache is at least 90%% full, because during warm-up a cold expert is\n"
+            "one that was not read yet, not one that is weak. Use\n"
+            "--disk-stage-drop-probe to see the score distribution and the cold\n"
+            "share first. Default: %.3f (disabled)",
+            (double) params.disk_stage_drop_fraction
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v >= 1.0f) {
+                throw std::invalid_argument("error: --disk-stage-drop-fraction must be in [0, 1)");
+            }
+            params.disk_stage_drop_fraction = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-below-rel"}, "A",
+        string_format(
+            "with --disk-stage-drop-fraction, only consider an expert for\n"
+            "dropping when its raw router score is below A times the layer's\n"
+            "highest routed score. A is scale-invariant, so it reads the same for\n"
+            "SOFTMAX, SIGMOID and SQRT_SOFTPLUS gating, and it is what keeps a\n"
+            "flat routing distribution (experts near equal) from losing a\n"
+            "significant expert just because Q is set. The highest-score expert\n"
+            "can never be below A * max, so it is always kept (default: %.2f)",
+            (double) params.disk_stage_drop_below_rel
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v <= 0.0f || v > 1.0f) {
+                throw std::invalid_argument("error: --disk-stage-drop-below-rel must be in (0, 1]");
+            }
+            params.disk_stage_drop_below_rel = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-max-mass"}, "M",
+        string_format(
+            "with --disk-stage-drop-fraction or substitution, hard ceiling on\n"
+            "the score mass a single-token decode layer may perturb, as a\n"
+            "fraction of that layer's routed score mass. Same accounting as\n"
+            "--disk-stage-drop-max-mass-token, but per layer instead of per\n"
+            "token: a drop contributes the score it removes, a substitution the\n"
+            "absolute score difference. When both ceilings are set both apply.\n"
+            "0 disables the ceiling (default: %.2f)",
+            (double) params.disk_stage_drop_max_mass
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("error: --disk-stage-drop-max-mass must be in [0, 1]");
+            }
+            params.disk_stage_drop_max_mass = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-max-mass-token"}, "T",
+        string_format(
+            "with --disk-stage-drop-fraction or substitution, hard ceiling on\n"
+            "the score mass a single-token decode may perturb across all of its\n"
+            "MoE layers, as a fraction of the token's total routed score mass.\n"
+            "A drop contributes the score it removes; a substitution contributes\n"
+            "the absolute score difference, so a spare stronger than the cold\n"
+            "expert counts too. The budget is a running total over the token's\n"
+            "layer fills, so by the end of the token the perturbation is at most\n"
+            "T of the token total. 0 disables the ceiling (default: %.2f)",
+            (double) params.disk_stage_drop_max_mass_token
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("error: --disk-stage-drop-max-mass-token must be in [0, 1]");
+            }
+            params.disk_stage_drop_max_mass_token = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-substitute-rel"}, "S",
+        string_format(
+            "with --load-mode dio, replace a cold routed expert of a single-token\n"
+            "decode with a nearby resident expert instead of reading it from disk\n"
+            "or dropping it. The spare must be one of the pool experts ranked just\n"
+            "below the routed set and its score must sit inside [S, 1/S] times the\n"
+            "cold score, so S controls how close the stand-in has to be and a\n"
+            "spare much stronger than the cold expert is rejected. The kept weight\n"
+            "becomes the spare score, so the expert count is unchanged. The top\n"
+            "routed expert is never substituted. Set S < 1 to enable, for example\n"
+            "0.90 (default: %.2f = off)",
+            (double) params.disk_stage_drop_substitute_rel
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v >= 1.0f) {
+                throw std::invalid_argument("error: --disk-stage-drop-substitute-rel must be in [0, 1)");
+            }
+            params.disk_stage_drop_substitute_rel = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-substitute-pool"}, "P",
+        string_format(
+            "with --disk-stage-drop-substitute-rel, how many of the highest\n"
+            "scoring non-routed experts to consider as substitutes. The router\n"
+            "already scores every expert, so the pool costs no extra compute. 0\n"
+            "keeps substitution off (default: %d)",
+            (int) params.disk_stage_drop_substitute_pool
+        ),
+        [](common_params & params, const std::string & value) {
+            const int v = std::stoi(value);
+            if (v < 0 || v > 64) {
+                throw std::invalid_argument("error: --disk-stage-drop-substitute-pool must be in [0, 64]");
+            }
+            params.disk_stage_drop_substitute_pool = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-probe"},
+        {"--no-disk-stage-drop-probe"},
+        string_format(
+            "with --load-mode dio, measure the router score distribution of the\n"
+            "single-token decode and print a calibration block in the disk-stage\n"
+            "report: the cold share of selections and of score mass, the quantiles\n"
+            "of the cold score relative to the layer max, the count and score mass\n"
+            "below a range of --disk-stage-drop-below-rel floors, and a simulation\n"
+            "of replacing a cold expert with a resident spare from just outside\n"
+            "the top-k. The quantiles are the inverse CDF, so to drop a given\n"
+            "share of cold reads set A to the matching quantile. The probe waits\n"
+            "for the same 90%% cache fill as dropping, so the calibration excludes\n"
+            "warm-up. Drops nothing by itself, so it can run without\n"
+            "--disk-stage-drop-fraction (default: %s)",
+            params.disk_stage_drop_probe ? "enabled" : "disabled"
+        ),
+        [](common_params & params, bool value) {
+            params.disk_stage_drop_probe = value;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-measure-every"}, "N",
+        string_format(
+            "with --disk-stage-drop-fraction, on one layer fill in every N\n"
+            "do not apply the cache-aware drop. The experts it would have\n"
+            "removed are read and computed anyway, so the true output norm of a\n"
+            "would-be drop is measured and the report can score the stored\n"
+            "per-expert estimate against it. This is a calibration tool: it\n"
+            "costs the disk reads the drop was meant to skip, so it is off by\n"
+            "default (default: %d)",
+            (int) params.disk_stage_drop_measure_every
+        ),
+        [](common_params & params, const std::string & value) {
+            const int v = std::stoi(value);
+            if (v < 0) {
+                throw std::invalid_argument("error: --disk-stage-drop-measure-every must be >= 0");
+            }
+            params.disk_stage_drop_measure_every = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-rank"}, "R",
+        string_format(
+            "with --disk-stage-drop-fraction, how to rank the cold, below-floor drop candidates. 'score' drops the lowest router score, 'real' drops the smallest estimated real output (score times the measured per-expert output norm), which removes the least real mass for the same skipped read. 'real' needs a per-expert norm estimate, which the post-compute measurement builds up over the run, and falls back to the layer average for experts with none (default: %s)",
+            params.disk_stage_drop_rank_real ? "real" : "score"
+        ),
+        [](common_params & params, const std::string & value) {
+            if (value == "real") {
+                params.disk_stage_drop_rank_real = true;
+            } else if (value == "score") {
+                params.disk_stage_drop_rank_real = false;
+            } else {
+                throw std::invalid_argument("error: --disk-stage-drop-rank must be 'score' or 'real'");
+            }
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-max-real-mass"}, "M",
+        string_format(
+            "with --disk-stage-drop-fraction, hard ceiling on the estimated real output mass a single-token decode layer may remove, as a fraction of that layer's estimated routed real mass. Same idea as --disk-stage-drop-max-mass, but on the measured quantity the report prints instead of the score proxy. 0 disables the ceiling (default: %.2f)",
+            (double) params.disk_stage_drop_max_real_mass
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("error: --disk-stage-drop-max-real-mass must be in [0, 1]");
+            }
+            params.disk_stage_drop_max_real_mass = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-max-real-mass-token"}, "T",
+        string_format(
+            "with --disk-stage-drop-fraction, the same real-mass ceiling as --disk-stage-drop-max-real-mass, but per single-token decode across all of its MoE layers. The budget is a running total over the token's layer fills. 0 disables the ceiling (default: %.2f)",
+            (double) params.disk_stage_drop_max_real_mass_token
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("error: --disk-stage-drop-max-real-mass-token must be in [0, 1]");
+            }
+            params.disk_stage_drop_max_real_mass_token = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-max-perturb"}, "P",
+        string_format(
+            "with --disk-stage-drop-fraction, hard ceiling on the estimated routed output-vector perturb a single-token decode layer may take from the drop, computed as sqrt(delta^2 / sum (w n)^2) from the stored output norms. This is the quantity the report's perturb numerator is built from, before the shared expert dampens it, so the reported token perturb is normally below the ceiling. The per-token perturb is an energy-weighted rms of the per-layer values, so this ceiling bounds the token too. 0 disables it (default: %.2f)",
+            (double) params.disk_stage_drop_max_perturb
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("error: --disk-stage-drop-max-perturb must be in [0, 1]");
+            }
+            params.disk_stage_drop_max_perturb = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-drop-real-target"}, "G",
+        string_format(
+            "with --disk-stage-drop-fraction, a per-layer governor target for the measured real drop impact. Each layer keeps a short average of its measured real impact; while it runs above G the layer's drop budget is scaled down in steps, and while it runs below G it is scaled back up. At the default fraction this is effectively a per-layer on/off, so it trades skipped reads in the expensive layers for a lower worst-layer impact. 0 disables the governor (default: %.2f)",
+            (double) params.disk_stage_drop_real_target
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("error: --disk-stage-drop-real-target must be in [0, 1]");
+            }
+            params.disk_stage_drop_real_target = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--disk-stage-l2-permanent-mib"}, "N",
+        string_format(
+            "with --load-mode dio, reserve N MiB of dedicated, RAM-locked host\n"
+            "memory as an L2 eviction pool that survives prefill (default: %" PRIu64 "\n"
+            ", 0 = off). The staging-slab and dense-vram L2 pools are cleared whenever\n"
+            "the slabs are reused for prefill; this pool is not, so the hot expert set\n"
+            "stays warm across turns. At load a small planner splits the budget across\n"
+            "the model's expert-bundle types and assigns each layer to either a slab,\n"
+            "dense or permanent pool so every layer keeps an L2, balancing the slot\n"
+            "depth across layers. It is attributed to the disk decode cache and does\n"
+            "not count against --pin-hot-experts-budget-mib",
+            params.disk_stage_l2_permanent_mib
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --disk-stage-l2-permanent-mib must be >= 0");
+            }
+            params.disk_stage_l2_permanent_mib = (uint64_t) value;
+        }
+    ).set_env("LLAMA_ARG_DISK_STAGE_L2_PERMANENT_MIB"));
+    add_opt(common_arg(
+        {"--disk-stage-l2-slru-protected-frac"}, "F",
+        string_format(
+            "with --load-mode dio, the share of each L2 eviction pool reserved for\n"
+            "the SLRU protected segment (default: %.2f); the rest is probation. A\n"
+            "miss enters probation, a hit promotes it to protected, and evictions\n"
+            "come from probation, so 1.0 is a pure frequency cache and 0.0 a pure\n"
+            "recency LRU. See --disk-stage-l2-permanent-mib for the pool itself",
+            (double) params.disk_stage_l2_slru_protected_frac
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 1.0f) {
+                throw std::invalid_argument("error: --disk-stage-l2-slru-protected-frac must be in [0, 1]");
+            }
+            params.disk_stage_l2_slru_protected_frac = v;
+        }
+    ).set_env("LLAMA_ARG_DISK_STAGE_L2_SLRU_PROTECTED_FRAC"));
+    add_opt(common_arg(
+        {"--hot-experts-prefetch"},
+        {"--no-hot-experts-prefetch"},
+        string_format(
+            "batch/prefill read-ahead of the MoE experts that were just routed but are not\n"
+            "mlock'd (--pin-hot-experts): issued per layer right before its FFN reads them on\n"
+            "multi-token ubatches, so prefill does not demand-page every expert row\n"
+            "(default: %s, opt-in). VRAM-resident experts are prefetched like any other: prefill\n"
+            "reads their host rows too (the VRAM tier serves decode graphs only). Skipped on\n"
+            "single-token decode, which re-reads the same pinned/VRAM-resident experts\n"
+            "every token. Fully independent: no pinning and no VRAM cache needed",
+            params.hot_experts_prefetch ? "enabled" : "disabled"
+        ),
+        [](common_params & params, bool value) {
+            params.hot_experts_prefetch = value;
+        }
+    ).set_env("LLAMA_ARG_HOTEXPERTS_PREFETCH"));
+    add_opt(common_arg(
+        {"--moe-expert-cache-budget-mib"}, "N",
+        string_format(
+            "GPU-resident cache for the HOTTEST MoE experts, layered on top of the hot-expert\n"
+            "cache (--pin-hot-experts, which is NOT required): both tiers are fed by the same\n"
+            "global decayed routing ranking, the VRAM tier copies the top of it so those\n"
+            "expert reads are skipped during decode. N = total device memory, in MiB, reserved\n"
+            "up-front for the whole cache (default: %" PRIu64 ", 0 = disabled): expert slots\n"
+            "and the per-layer device tables. The pool is allocated at load\n"
+            "time, so whether the budget fits is decided there (when it does not, 25 MiB are\n"
+            "shaved off and the allocation retried, down to 25 MiB, after which the cache is\n"
+            "disabled), and the per-layer slot counts\n"
+            "are then carved from it once the first single-token decode tokens have profiled\n"
+            "the routing (the shared ranking is decode-only): hot layers get many slots, cold\n"
+            "layers none. With no pin settings the ranking is still observed but nothing is\n"
+            "mlock'd",
+            params.n_moe_cache_budget_mib
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --moe-expert-cache-budget-mib must be >= 0");
+            }
+            params.n_moe_cache_budget_mib = (uint64_t) value;
+        }
+    ).set_env("LLAMA_ARG_MOE_EXPERT_CACHE_BUDGET_MIB"));
+    add_opt(common_arg(
+        {"--moe-expert-cache-inserts"}, "N",
+        string_format(
+            "max expert uploads queued to the upload worker at once, GLOBAL across\n"
+            "all cached layers combined (default: %d). The worker uploads continuously\n"
+            "while experts are pending, so this bounds the queue depth instead of the\n"
+            "per-step rate: a burst right after activation and each content rebalance\n"
+            "fills the cache at upload speed. Raise it only to queue more work ahead\n"
+            "of the worker during those bursts",
+            params.n_moe_cache_inserts
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --moe-expert-cache-inserts must be >= 0");
+            }
+            params.n_moe_cache_inserts = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_EXPERT_CACHE_INSERTS"));
+    add_opt(common_arg(
+        {"--moe-expert-cache-drift-percent"}, "P",
+        string_format(
+            "rebuild the MoE expert cache layout when it drifts more than P%% from the\n"
+            "ideal composition for the current routing ranking (default: %.1f, 0 = disabled).\n"
+            "At each content rebalance the cache compares its per-layer slot counts against\n"
+            "the counts the current ranking would carve from the pool; when more than P%% of\n"
+            "the slots differ the whole layout is rebuilt (experts are evicted back to the\n"
+            "RAM tier and re-uploaded). 0 keeps the layout fixed between prompt boundaries",
+            (double) params.n_moe_cache_drift_percent
+        ),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (v < 0.0f || v > 100.0f) {
+                throw std::invalid_argument("error: --moe-expert-cache-drift-percent must be in [0, 100]");
+            }
+            params.n_moe_cache_drift_percent = v;
+        }
+    ));
+    add_opt(common_arg(
+        {"--moe-expert-cache-decay-tokens"}, "N",
+        string_format(
+            "rank the VRAM MoE expert cache by its own RECENT routing counts instead of\n"
+            "the shared long-term ranking, halved every N single-token decode tokens\n"
+            "(default: %" PRIu64 ", 0 = share the long-term ranking). The RAM/disk tier\n"
+            "keeps the long-term ranking, so the VRAM tier can track a topic change\n"
+            "without churning the RAM set. A short window re-converges fast but makes\n"
+            "the top set noisy; 128-512 is the useful range. Only the decoder writes\n"
+            "the counts, so only single-token decode ubatches age the window",
+            params.n_moe_cache_decay_tokens
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --moe-expert-cache-decay-tokens must be >= 0");
+            }
+            params.n_moe_cache_decay_tokens = (uint64_t) value;
+        }
+    ).set_env("LLAMA_ARG_MOE_EXPERT_CACHE_DECAY_TOKENS"));
+    add_opt(common_arg(
+        {"--moe-expert-cache-rebalance-tokens"}, "N",
+        string_format(
+            "content tokens between VRAM MoE expert cache rebalances (default: %" PRIu64
+            ", 0 = default). Each rebalance refreshes the ranking snapshot and reconciles\n"
+            "the cached experts with it, so this bounds how fast the VRAM set can follow a\n"
+            "topic change. Lowering it (for example 128) reacts sooner at the cost of more\n"
+            "re-ranking work on the decode thread; it does not affect the RAM, L2 or disk tiers",
+            params.n_moe_cache_rebalance_tokens
+        ),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("error: --moe-expert-cache-rebalance-tokens must be >= 0");
+            }
+            params.n_moe_cache_rebalance_tokens = (uint64_t) value;
+        }
+    ).set_env("LLAMA_ARG_MOE_EXPERT_CACHE_REBALANCE_TOKENS"));
+    add_opt(common_arg(
+        {"--dense-vram-tensors"}, "REGEX[,REGEX...]",
+        "decode-only promotion of host-resident dense weights into the VRAM the MoE\n"
+        "expert cache reclaims from the prefill compute buffer (--moe-expert-cache-*).\n"
+        "A comma-separated list of regular expressions over model tensor names, for\n"
+        "example 'blk\\\\.\\\\d+\\\\.attn_output\\\\.weight,output\\\\.weight'. At every prefill -> decode\n"
+        "transition the matching tensors that currently live in host memory are copied\n"
+        "to the device and their matmuls run on the GPU during decode; at decode ->\n"
+        "prefill the originals are restored, so prefill is unchanged. The copies share\n"
+        "the reclaimed bytes with the expert cache, so the expert cache pool shrinks by\n"
+        "their size. Requires the MoE expert cache (--moe-expert-cache-budget-mib).\n"
+        "Empty = disabled",
+        [](common_params & params, const std::string & value) {
+            params.dense_vram_tensors = value;
+        }
+    ).set_env("LLAMA_ARG_DENSE_VRAM_TENSORS"));
     GGML_ASSERT(params.n_gpu_layers < 0); // string_format would need to be extended for a default >= 0
     add_opt(common_arg(
         {"-ngl", "--gpu-layers", "--n-gpu-layers"}, "N",
@@ -2937,6 +3590,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
         [](common_params & params) {
             params.check_tensors = true;
+        }
+    ));
+    add_opt(common_arg(
+        {"--sparse-attn"},
+        "use the sparse attention indexer where the model provides one (default: full attention)",
+        [](common_params & params) {
+            params.sparse_attn = true;
         }
     ));
     add_opt(common_arg(

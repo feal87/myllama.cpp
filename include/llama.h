@@ -213,6 +213,7 @@ extern "C" {
         LLAMA_LOAD_MODE_MLOCK      =  2, // force system to keep model in RAM rather than swapping or compressing
         LLAMA_LOAD_MODE_MMAP_MLOCK =  3, // mmap + force system to keep model in RAM rather than swapping or compressing
         LLAMA_LOAD_MODE_DIRECT_IO  =  4, // use direct I/O if available
+        LLAMA_LOAD_MODE_MMAP_PIN   = 5, // mmap, do NOT mlock all weights; only hot experts are mlocked at runtime (use with n_pin_hot_experts)
     };
 
     LLAMA_API const char * llama_load_mode_name(enum llama_load_mode load_mode);
@@ -222,6 +223,7 @@ extern "C" {
         LLAMA_LAZY_MODE_OFF  = 0, // always read the whole tensor up front
         LLAMA_LAZY_MODE_AUTO = 1, // lazy only for marked tensors larger than 4 GiB (requires mmap)
         LLAMA_LAZY_MODE_ON   = 2, // read the rows of tensors marked by the arch on demand (requires mmap)
+        LLAMA_LAZY_MODE_DIRECT = 3, // like ON, but the arch reads the rows with explicit offset reads instead of demand paging the mmap
     };
 
     enum llama_context_type {
@@ -342,6 +344,8 @@ extern "C" {
 
         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
 
+        int32_t ple_cache_mib; // RAM budget for the lazy PLE row cache, 0 disables it
+
         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
         int32_t main_gpu;
 
@@ -366,6 +370,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool sparse_attn;     // use the sparse attention indexer where the model provides one (default: full attention)
     };
 
     struct llama_sampler_seq_config {
@@ -404,11 +409,109 @@ extern "C" {
         ggml_backend_sched_eval_callback cb_eval;
         void * cb_eval_user_data;
 
+        // number of hottest MoE experts to mlock per layer (total slots = N x
+        // num_moe_layers), ranked GLOBALLY across all layers inside their
+        // existing host-memory weight tensors, based on observed router usage
+        // (0 = disabled). No effect on experts offloaded to a non-host buffer.
+        // incompatible with a caller-supplied cb_eval, since only one eval
+        // callback can be installed at a time (a warning is logged and pinning
+        // is skipped in that case).
+        int32_t n_pin_hot_experts;
+
+        // hard cap, in bytes, on total memory mlock'd by n_pin_hot_experts across
+        // ALL layers combined (0 = unlimited). Because mlock() faults pages into
+        // RAM as part of locking them, leaving this at 0 with a large model/N
+        // can cause the OS to kill the process for memory exhaustion rather than
+        // n_pin_hot_experts simply having no effect -- setting an explicit budget
+        // that leaves headroom for the KV cache and compute buffers is strongly
+        // recommended whenever n_pin_hot_experts > 0.
+        uint64_t n_pin_hot_experts_budget_bytes;
+
+        // with --load-mode dio, max layers that share one disk decode-cache pool
+        // (0 = no limit, one pool per expert tensor group; 1 = no pooling).
+        // Layers in a pool share resident slots, so a hot layer can borrow from a
+        // cold one, but the CPU mul_mat_id scans every slot of the shared pool
+        // tensor, so a larger pool costs more fixed per-layer work. 6 balances
+        // the two.
+        int32_t n_pin_hot_experts_pool_layers;
+
+        // print the periodic MoE expert-tier stats report (RAM pin tier + VRAM
+        // MoE tier: totals, hit rates, list churn, per-layer breakdown) every N
+        // seconds of evaluation (0 = disabled, a final hot-expert summary is
+        // still printed when the context is destroyed). Shared by the pin and
+        // MoE tiers.
+        uint64_t n_experts_stats_interval;
+
+        // halve all hot-expert usage counts every N tokens (0 = disabled,
+        // lifetime counts). With aging, the pin set tracks the RECENT routing
+        // mix instead of letting experts that were hot at the start of a long
+        // session occupy slots after they drifted cold.
+        uint64_t n_pin_hot_experts_decay_tokens;
+
+        // divisor applied to all hot-expert usage counts at every prompt start,
+        // so the pin set re-converges on the new prompt's routing mix (0 or 1
+        // = keep the counts across prompts). The same trade-off as the periodic
+        // halving above, but per prompt instead of per token budget.
+        uint64_t n_pin_hot_experts_prompt_decay;
+
+        // minimum usage count an expert must reach before the RAM tier mlock's
+        // it (0 = pin any routed expert as soon as a slot is free). A count is
+        // one single-token decode ubatch that routed the expert, halved every
+        // n_pin_hot_experts_decay_tokens, so with aging the floor reads as
+        // "routes in roughly the last decay window": a one-off route is noise,
+        // not heat, and must not churn the pin set. Scale it with the decay
+        // window (shorter window, lower counts -> lower floor).
+        uint64_t n_pin_hot_experts_min_count;
+
+        // decode-only MoE routing profile output in JSONL format (nullptr = disabled)
+        const char * expert_profile_path;
+
+        // base set of experts read into the disk decode cache at load and never
+        // evicted (nullptr = disabled). Requires the disk stage (--load-mode dio)
+        const char * pin_experts_from_profile_path;
+
+        // warm set of experts read into the remaining disk decode-cache slots at
+        // load, evictable like any other resident (nullptr = disabled). Requires
+        // the disk stage; base experts already listed there are skipped
+        const char * warm_experts_from_profile_path;
+
+        // GPU-resident cache for host-offloaded MoE expert weights, VRAM tier on
+        // top of the hot-expert cache (--pin-hot-experts). Decode on a
+        // host-offloaded MoE layer is host-RAM-bandwidth bound; this serves the
+        // recently routed experts from VRAM instead. The routing ranking is
+        // observed automatically when this tier is requested, so --pin-hot-experts
+        // is NOT required (without it nothing is mlock'd). See llama-moecache.h.
+        uint64_t n_moe_cache_budget_bytes; // total device memory reserved up-front for the whole cache: expert slots
+                                           // and the per-layer device tables (0 = no cap). The per-layer
+                                           // layout is carved from this pool once routing is observed and always fits
+        int32_t  n_moe_cache_inserts;      // max expert uploads queued to the upload worker at once, across all
+                                           // cached layers (0 = auto: 2). The worker uploads continuously while
+                                           // experts are pending, so this caps queue depth, not the per-step rate
+        float    n_moe_cache_drift_percent;// rebuild the per-layer layout when its slot counts drift more than
+                                           // this percent from the ideal composition for the current ranking
+                                           // (0 = keep the layout fixed between prompt boundaries)
+        uint64_t n_moe_cache_decay_tokens; // rank the VRAM tier by its own recent routing counts, halved every N
+                                           // single-token decode tokens, instead of the shared long-term ranking,
+                                           // so a topic change re-converges the cache without churning the RAM tier
+                                           // (0 = share the long-term ranking)
+        uint64_t n_moe_cache_rebalance_tokens; // content tokens between VRAM content rebalances: the ranking
+                                           // snapshot is refreshed and the residents reconciled every N decode
+                                           // tokens, so this is the floor on how fast the VRAM set can move
+                                           // (0 = default 256)
+
+        // Decode-only promotion of host-resident dense weights into the VRAM
+        // reclaimed from the prefill compute buffer (the same pool the MoE expert
+        // cache uses). A comma-separated list of std::regex over model tensor
+        // names, e.g. "blk\\.\\d+\\.attn_output\\.weight,output\\.weight". The
+        // matched tensors are copied to the GPU at each prefill -> decode
+        // transition and restored at decode -> prefill, so decode runs their
+        // matmuls on the GPU while prefill keeps using the host copies. Requires
+        // the MoE expert cache (--moe-expert-cache-budget-mib) for the VRAM swap.
+        // Empty = disabled
+        const char * dense_vram_tensors;
+
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
-
-        size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
-        float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
@@ -428,6 +531,103 @@ extern "C" {
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
 
+        // [EXPERIMENTAL] batch/prefill-only read-ahead of the routed-but-unpinned
+        // MoE expert rows (default: false = opt-in). Issued per layer right before
+        // that layer's FFN reads the rows on multi-token ubatches; single-token
+        // decode is skipped (it re-reads the same pinned/VRAM-resident experts, so
+        // prefetch there is pure churn). Fully independent of n_pin_hot_experts
+        // and n_moe_cache_*: on its own it starts the router-observation engine.
+        // See llama-hot-experts.h.
+        bool hot_experts_prefetch;
+
+        // a multi-token ubatch smaller than this many tokens reads only the
+        // routed experts (fill_selected) instead of the whole layer slab (fill).
+        // Small ubatches route few experts, so the sparse read wins; large ones
+        // touch almost every expert and the sequential slab read wins. Compared
+        // against the ubatch size, not the prompt length. 0 always streams the
+        // slab. Resolved from --disk-stage-sparse-max, then the
+        // LLAMA_DISK_STAGE_SPARSE_MAX environment variable, then 32.
+        int32_t disk_stage_sparse_max;
+
+        // cache-aware opportunistic dropping (--load-mode dio, Windows). On a
+        // single-token decode layer a routed expert is dropped when it would
+        // need a disk read (not in VRAM, a filled RAM resident or the L2 pool)
+        // AND its raw router score is below disk_stage_drop_below_rel times the
+        // layer's highest routed score. At most the lowest
+        // disk_stage_drop_fraction of the routed experts are dropped. The
+        // relative floor keeps the knob portable across gating functions (only
+        // SOFTMAX is a true probability) and leaves the top of a flat layer
+        // untouched. Dropped experts are skipped before the read and
+        // renormalized out of the expert weights. 0 = off.
+        float disk_stage_drop_fraction;   // cap on the dropped fraction, [0, 1)
+        float disk_stage_drop_below_rel;  // relative floor, (0, 1]
+        // hard ceiling on the score mass a single decode layer may perturb
+        // (--disk-stage-drop-max-mass), as a fraction of that layer's routed
+        // score mass. Same drop/substitution accounting as the token cap below,
+        // but applied per layer. 0 = off
+        float disk_stage_drop_max_mass;         // [0, 1]
+        // hard ceiling on the score mass a single decode token may perturb
+        // (--disk-stage-drop-max-mass-token), as a fraction of the token's
+        // routed score mass. A drop contributes its removed score; a
+        // substitution contributes the absolute score difference, so a spare
+        // stronger than the cold expert counts too. The budget accumulates over
+        // the token's layer fills, so at the end the total perturbation is at
+        // most this fraction of the token total. 0 = off
+        float disk_stage_drop_max_mass_token;   // [0, 1]
+        // substitution (--disk-stage-drop-substitute-rel/pool): a cold routed
+        // expert is replaced by a nearby resident expert instead of being read
+        // or dropped. The spare must score inside [S, 1/S] times the cold score
+        // and be one of the pool experts ranked just below the routed set, so
+        // S < 1 turns it on and pool = 0 keeps it off. The kept weight becomes
+        // the spare score, so the mixture stays full
+        float   disk_stage_drop_substitute_rel;    // score window floor, (0, 1)
+        int32_t disk_stage_drop_substitute_pool;   // extra experts considered, >= 0
+
+        // measure the routed score distribution and print a calibration line in
+        // the disk-stage report without dropping anything (--disk-stage-drop-probe)
+        bool disk_stage_drop_probe;
+
+        // on one layer fill in every N, do not apply the drop so the experts it
+        // would have removed are computed and the stored output-norm estimate
+        // can be scored against the truth (--disk-stage-drop-measure-every).
+        // Costs the skipped disk reads on those fills, so 0 = off
+        int32_t disk_stage_drop_measure_every;
+
+        // rank the drop candidates by their estimated real output impact
+        // (score * measured output norm) instead of by score alone
+        // (--disk-stage-drop-rank). true = real (default), false = score
+        bool disk_stage_drop_rank_real;
+
+        // hard ceilings on the estimated real output mass the drop removes, as a
+        // fraction of the layer's / token's routed real mass. Same idea as
+        // disk_stage_drop_max_mass, but on the measured quantity
+        // (--disk-stage-drop-max-real-mass[-token], 0 = off)
+        float disk_stage_drop_max_real_mass;
+        float disk_stage_drop_max_real_mass_token;
+
+        // hard ceiling on the estimated routed output-vector perturb a single
+        // layer may take from the drop, sqrt(delta^2 / sum (w n)^2), computed
+        // from the stored norms before the layer runs
+        // (--disk-stage-drop-max-perturb, 0 = off). It bounds the token perturb
+        // too: the token value is an energy-weighted rms of the layer values
+        float disk_stage_drop_max_perturb;
+
+        // per-layer governor target: when a layer's measured real drop impact
+        // runs above this share its drop budget is scaled down, and scaled back
+        // up when it runs below (--disk-stage-drop-real-target, 0 = off)
+        float disk_stage_drop_real_target;
+
+        // disk stage: dedicated mlocked CPU memory used as an L2 eviction pool
+        // that survives prefill (--disk-stage-l2-permanent-mib). Unlike the
+        // staging-slab and dense-vram L2 pools, its entries are not cleared when
+        // the slabs are reused for prefill, so the hot expert set stays warm
+        // across turns. 0 = off
+        uint64_t disk_stage_l2_permanent_bytes;
+
+        // disk stage: share of each L2 eviction pool held in the SLRU protected
+        // segment, the rest is probation (--disk-stage-l2-slru-protected-frac)
+        float disk_stage_l2_slru_protected_frac;
+
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
         // note: the samplers must be sampler chains (i.e. use llama_sampler_chain_init)
@@ -437,6 +637,11 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // tool-conditioned expert base template (nullptr = disabled). The file
+        // names the always-resident base set, named mode sets and tool-name rules;
+        // requires the disk decode cache (--load-mode dio)
+        const char * pin_experts_template_path;
     };
 
     struct llama_model_tensor_override {
@@ -849,6 +1054,19 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // Check if the memory has a lazy quantization ladder that can be reset
+    LLAMA_API bool llama_memory_can_reset_lazy_quant(llama_memory_t mem);
+
+    // Reset a lazy-quantized memory to its higher-precision overlay type
+    // Only effective when the memory is empty, returns true if it was reset
+    LLAMA_API bool llama_memory_reset_lazy_quant(llama_memory_t mem);
+
+    // Reset a lazy-quantized memory to its higher-precision overlay type and
+    // invalidate the cached compute graphs, so the next decode rebuilds them
+    // for the restored rung. Use this instead of llama_memory_reset_lazy_quant
+    // when the reset happens outside of a decode.
+    LLAMA_API bool llama_context_reset_lazy_quant(struct llama_context * ctx);
+
     //
     // State / sessions
     //
@@ -956,6 +1174,34 @@ extern "C" {
                    const uint8_t * src,
                           size_t   size,
                     llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags);
+
+    // Get/set a position range of a sequence state. Unlike the _ext variants,
+    // these work only on the attention part of a hybrid cache and the setter
+    // merges into the live cache instead of replacing the sequence.
+    LLAMA_API size_t llama_state_seq_get_size_range_ext(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                      llama_pos   pos_begin,
+                      llama_pos   pos_end,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API size_t llama_state_seq_get_data_range_ext(
+            struct llama_context * ctx,
+                         uint8_t * dst,
+                          size_t   size,
+                    llama_seq_id   seq_id,
+                      llama_pos   pos_begin,
+                      llama_pos   pos_end,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API size_t llama_state_seq_set_data_range_ext(
+            struct llama_context * ctx,
+                   const uint8_t * src,
+                          size_t   size,
+                    llama_seq_id   dest_seq_id,
+                      llama_pos   pos_begin,
+                      llama_pos   pos_end,
            llama_state_seq_flags   flags);
 
     //
@@ -1143,6 +1389,20 @@ extern "C" {
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+
+    // Flush the accumulated decode expert profile (--expert-profile) to disk and
+    // start a new record. No-op when profiling is disabled.
+    LLAMA_API void llama_expert_profile_flush(struct llama_context * ctx);
+
+    // Queue the tool-conditioned base-expert set for the next server turn.
+    // Tool names are matched by the template loaded with --pin-experts-template.
+    // Thread-safe: the change is applied by the decode thread at the next ubatch
+    // boundary, so this may be called while a graph is in flight.
+    LLAMA_API void llama_expert_base_set_tools(struct llama_context * ctx, const char * const * tools, size_t n_tools);
+
+    // Queue the expert set configured for Markdown fenced code blocks.
+    // Returns false when the template has no 'fence' set.
+    LLAMA_API bool llama_expert_base_set_fence(struct llama_context * ctx);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously

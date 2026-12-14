@@ -356,6 +356,7 @@ struct llama_hparams {
     uint32_t indexer_top_k     = 0;
     uint32_t indexer_kpool     = 0; // k-pool size
     bool     indexer_kpool_select_tail = true;
+    bool     sparse_attn = false; // runtime: use the sparse indexer where the model provides one
     // head-size slots per cached indexer row, the last one holds the pooled key
     uint32_t indexer_kpool_row = 3;
     // pools are consecutive cells in sequence order, not runs of consecutive positions

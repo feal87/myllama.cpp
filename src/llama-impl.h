@@ -1,7 +1,9 @@
 #pragma once
 
 #include "ggml.h" // for ggml_log_level
+#include "ggml-backend.h"
 
+#include <cstdlib>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -30,6 +32,20 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void * 
 #define LLAMA_LOG_ERROR(...) llama_log_internal(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
 #define LLAMA_LOG_DEBUG(...) llama_log_internal(GGML_LOG_LEVEL_DEBUG, __VA_ARGS__)
 #define LLAMA_LOG_CONT(...)  llama_log_internal(GGML_LOG_LEVEL_CONT , __VA_ARGS__)
+
+//
+// memory accounting
+//
+
+// attribute every backend buffer allocated on this thread until the guard is
+// destroyed to `tag` (diagnostics, see ggml_backend_mem_foreach)
+struct llama_mem_tag_scope {
+    explicit llama_mem_tag_scope(const char * tag) { ggml_backend_mem_push(tag); }
+    ~llama_mem_tag_scope() { ggml_backend_mem_pop(); }
+
+    llama_mem_tag_scope(const llama_mem_tag_scope &) = delete;
+    llama_mem_tag_scope & operator=(const llama_mem_tag_scope &) = delete;
+};
 
 //
 // helpers
@@ -101,6 +117,33 @@ void replace_all(std::string & s, const std::string & search, const std::string 
 // TODO: rename to llama_format ?
 LLAMA_ATTRIBUTE_FORMAT(1, 2)
 std::string format(const char * fmt, ...);
+
+// append a "label entry entry ..." diagnostic row to out, wrapped at about 110
+// columns. entry(i) returns the i-th entry with its own leading space, or an
+// empty string to skip it. Nothing is appended when no entry is kept
+template <typename F>
+void llama_append_wrapped_row(std::string & out, const std::string & label, size_t n, F && entry) {
+    std::string       row    = label;
+    const std::string indent(label.size(), ' ');
+    for (size_t i = 0; i < n; ++i) {
+        const std::string s = entry(i);
+        if (s.empty()) {
+            continue;
+        }
+        // wrap before the entry that would cross the width, so every line stays
+        // under it and no trailing indent-only line is emitted
+        if (row.size() > indent.size() && row.size() + s.size() > 110) {
+            out += row;
+            out += '\n';
+            row = indent;
+        }
+        row += s;
+    }
+    if (row.size() > indent.size()) {
+        out += row;
+        out += '\n';
+    }
+}
 
 std::string llama_format_tensor_shape(const std::vector<int64_t> & ne);
 std::string llama_format_tensor_shape(const struct ggml_tensor * t);

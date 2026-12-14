@@ -118,6 +118,82 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
+// --moe-expert-cache*: release / re-reserve the MoE expert cache's device pool
+// so its VRAM can serve another consumer (e.g. the mmproj) and be restored
+// afterwards. suspend() must be called with no graph in flight. Both are no-ops
+// that return false when the cache is disabled. budget_bytes() and device()
+// describe the pool (0 / null when disabled) for the caller's fit check.
+LLAMA_API bool         llama_moe_cache_suspend      (struct llama_context * ctx);
+LLAMA_API bool         llama_moe_cache_resume       (struct llama_context * ctx);
+LLAMA_API uint64_t     llama_moe_cache_budget_bytes (const struct llama_context * ctx);
+LLAMA_API ggml_backend_dev_t llama_moe_cache_device (const struct llama_context * ctx);
+
+struct llama_expert_cache_stats {
+    bool     enabled = false;
+    bool     active  = false;
+    uint64_t residents        = 0;
+    uint64_t capacity         = 0;
+    uint64_t resident_bytes   = 0;
+    uint64_t locked_bytes     = 0;
+    uint64_t pool_bytes       = 0;
+    uint64_t budget_bytes     = 0;
+    uint64_t route_hits       = 0;
+    uint64_t route_misses     = 0;
+    uint64_t route_routed     = 0;
+    uint64_t assigned_routes  = 0;
+    uint64_t unassigned_routes = 0;
+    uint64_t fills            = 0;
+    uint64_t base_routes      = 0;
+    uint64_t base_experts_used = 0;
+    uint64_t resident_changes = 0;
+    uint64_t uploads_queued   = 0;
+    uint64_t uploads_succeeded = 0;
+    uint64_t uploads_failed   = 0;
+    uint64_t rebalances       = 0;
+    // cache-aware opportunistic dropping (--disk-stage-drop-fraction): routed experts
+    // skipped instead of read from disk, and the disk bytes those reads would have cost
+    uint64_t dropped_routes   = 0;
+    uint64_t dropped_bytes    = 0;
+    // substitution (--disk-stage-drop-substitute-rel/pool): cold routed experts
+    // served by a nearby resident one instead of a disk read
+    uint64_t substituted_routes = 0;
+    uint64_t substituted_bytes  = 0;
+};
+
+struct llama_expert_l2_stats {
+    bool     enabled = false;
+    bool     warm    = false;
+    uint64_t entries          = 0;
+    uint64_t capacity         = 0;
+    uint64_t hits             = 0;
+    uint64_t misses           = 0;
+    uint64_t cold_lookups     = 0;
+    uint64_t hit_bytes        = 0;
+    uint64_t promotions       = 0;
+    uint64_t promotion_bytes  = 0;
+    uint64_t evictions        = 0;
+    uint64_t demotions        = 0;
+    // subset of entries/capacity backed by the permanent (prefill-surviving)
+    // L2 pool (--disk-stage-l2-permanent-mib)
+    uint64_t permanent_entries  = 0;
+    uint64_t permanent_capacity = 0;
+    uint64_t decode_fill_calls       = 0;
+    uint64_t decode_fill_bytes       = 0;
+    uint64_t decode_fill_microseconds = 0;
+};
+
+struct llama_expert_stats {
+    bool     dio_active = false;
+    uint64_t routed_experts = 0;
+    uint64_t decode_tokens  = 0;
+    uint64_t experts_seen   = 0;
+
+    llama_expert_cache_stats decode_cache;
+    llama_expert_l2_stats    disk_l2;
+    llama_expert_cache_stats vram_cache;
+};
+
+LLAMA_API llama_expert_stats llama_get_expert_stats(const struct llama_context * ctx);
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 

@@ -1591,10 +1591,28 @@ char * common_get_model_or_exit(int argc, char * argv[]) {
     return path;
 }
 
-common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
+static const char * common_context_seq_rm_type_name(common_context_seq_rm_type type) {
+    switch (type) {
+        case COMMON_CONTEXT_SEQ_RM_TYPE_NO:   return "no";
+        case COMMON_CONTEXT_SEQ_RM_TYPE_PART: return "part";
+        case COMMON_CONTEXT_SEQ_RM_TYPE_FULL: return "full";
+        case COMMON_CONTEXT_SEQ_RM_TYPE_RS:   return "rs";
+        default:                              return "auto";
+    }
+}
+
+common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx, common_context_seq_rm_type force) {
     auto * mem = llama_get_memory(ctx);
     if (mem == nullptr) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    }
+
+    // the capability is a property of the memory implementation, so it can be
+    // pinned instead of probed. a value the memory cannot honour aborts later, in
+    // common_context_seq_rm()
+    if (force != COMMON_CONTEXT_SEQ_RM_TYPE_AUTO) {
+        COM_TRC("%s: using seq_rm type '%s' without probing\n", __func__, common_context_seq_rm_type_name(force));
+        return force;
     }
 
     if (llama_n_rs_seq(ctx) > 0) {
@@ -1705,10 +1723,12 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
     mparams.lazy_mode = params.lazy_mode;
+    mparams.ple_cache_mib = params.ple_cache_mib;
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;
     mparams.no_host         = params.no_host;
+    mparams.sparse_attn     = params.sparse_attn;
 
     if (params.kv_overrides.empty()) {
         mparams.kv_overrides = NULL;
@@ -1772,6 +1792,40 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.flash_attn_type   = params.flash_attn_type;
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+    cparams.n_pin_hot_experts  = params.n_pin_hot_experts;
+    cparams.n_pin_hot_experts_budget_bytes = params.n_pin_hot_experts_budget_mib * 1024ull * 1024ull;
+    cparams.n_pin_hot_experts_pool_layers  = params.n_pin_hot_experts_pool_layers;
+    cparams.n_experts_stats_interval = params.n_experts_stats_interval;
+    cparams.n_pin_hot_experts_decay_tokens   = params.n_pin_hot_experts_decay_tokens;
+    cparams.n_pin_hot_experts_prompt_decay    = params.n_pin_hot_experts_prompt_decay;
+    cparams.n_pin_hot_experts_min_count      = params.n_pin_hot_experts_min_count;
+    cparams.expert_profile_path              = params.expert_profile.empty() ? nullptr : params.expert_profile.c_str();
+    cparams.pin_experts_from_profile_path    = params.pin_experts_from_profile.empty() ? nullptr : params.pin_experts_from_profile.c_str();
+    cparams.warm_experts_from_profile_path   = params.warm_experts_from_profile.empty() ? nullptr : params.warm_experts_from_profile.c_str();
+    cparams.pin_experts_template_path        = params.pin_experts_template.empty() ? nullptr : params.pin_experts_template.c_str();
+    cparams.n_moe_cache_budget_bytes = params.n_moe_cache_budget_mib * 1024ull * 1024ull;
+    cparams.n_moe_cache_inserts      = params.n_moe_cache_inserts;
+    cparams.n_moe_cache_drift_percent = params.n_moe_cache_drift_percent;
+    cparams.n_moe_cache_decay_tokens  = params.n_moe_cache_decay_tokens;
+    cparams.n_moe_cache_rebalance_tokens = params.n_moe_cache_rebalance_tokens;
+    cparams.dense_vram_tensors       = params.dense_vram_tensors.empty() ? nullptr : params.dense_vram_tensors.c_str();
+    cparams.hot_experts_prefetch     = params.hot_experts_prefetch;
+    cparams.disk_stage_sparse_max    = params.disk_stage_sparse_max;
+    cparams.disk_stage_drop_fraction  = params.disk_stage_drop_fraction;
+    cparams.disk_stage_drop_below_rel = params.disk_stage_drop_below_rel;
+    cparams.disk_stage_drop_max_mass = params.disk_stage_drop_max_mass;
+    cparams.disk_stage_drop_max_mass_token = params.disk_stage_drop_max_mass_token;
+    cparams.disk_stage_drop_substitute_rel  = params.disk_stage_drop_substitute_rel;
+    cparams.disk_stage_drop_substitute_pool = params.disk_stage_drop_substitute_pool;
+    cparams.disk_stage_drop_probe     = params.disk_stage_drop_probe;
+    cparams.disk_stage_drop_measure_every = params.disk_stage_drop_measure_every;
+    cparams.disk_stage_drop_rank_real = params.disk_stage_drop_rank_real;
+    cparams.disk_stage_drop_max_real_mass = params.disk_stage_drop_max_real_mass;
+    cparams.disk_stage_drop_max_real_mass_token = params.disk_stage_drop_max_real_mass_token;
+    cparams.disk_stage_drop_max_perturb = params.disk_stage_drop_max_perturb;
+    cparams.disk_stage_drop_real_target = params.disk_stage_drop_real_target;
+    cparams.disk_stage_l2_permanent_bytes = params.disk_stage_l2_permanent_mib * 1024ull * 1024ull;
+    cparams.disk_stage_l2_slru_protected_frac = params.disk_stage_l2_slru_protected_frac;
     cparams.offload_kqv       = !params.no_kv_offload;
     cparams.no_perf           = params.no_perf;
     cparams.op_offload        = !params.no_op_offload;
@@ -1780,9 +1834,6 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
-
-    cparams.moe_cache_size      = params.moe_cache_size;
-    cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
     return cparams;
 }
@@ -2430,10 +2481,16 @@ bool common_prompt_batch_decode(
 }
 
 size_t common_prompt_checkpoint::size() const {
+    if (on_disk) {
+        return size_tgt + size_dft + size_spec;
+    }
     return data_tgt.size() + data_dft.size() + data_spec.size();
 }
 
 bool common_prompt_checkpoint::empty() const {
+    if (on_disk) {
+        return size_tgt == 0;
+    }
     return data_tgt.empty();
 }
 
@@ -2442,6 +2499,15 @@ void common_prompt_checkpoint::clear() {
 
     pos_min = 0;
     pos_max = 0;
+
+    on_disk   = false;
+    disk_id   = 0;
+    off_tgt   = 0;
+    size_tgt  = 0;
+    off_dft   = 0;
+    size_dft  = 0;
+    off_spec  = 0;
+    size_spec = 0;
 
     data_tgt.clear();
     data_dft.clear();
@@ -2455,6 +2521,18 @@ void common_prompt_checkpoint::update_pos(
     this->n_tokens = n_tokens;
     this->pos_min  = pos_min;
     this->pos_max  = pos_max;
+}
+
+uint64_t common_prompt_checkpoint::hash_tokens(const llama_token * toks, int64_t n) {
+    // FNV-1a over the token prefix; collisions only cost a wasted reprocess
+    uint64_t h = 1469598103934665603ull;
+    for (int64_t i = 0; i < n; ++i) {
+        h ^= (uint64_t) (uint32_t) toks[i];
+        h *= 1099511628211ull;
+    }
+    h ^= (uint64_t) n;
+    h *= 1099511628211ull;
+    return h;
 }
 
 void common_prompt_checkpoint::update_tgt(
