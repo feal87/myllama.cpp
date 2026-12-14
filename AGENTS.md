@@ -1,8 +1,35 @@
 # Instructions for llama.cpp
 
-AI-generated code is allowed. The user is 100% responsible for every line, however it was produced. Codebase guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
+> [!IMPORTANT]
+> This is a personal fork (`feal87/myllama.cpp`), not upstream `ggml-org/llama.cpp`.
+> The git rules below do not apply here: the agent may `git commit` and `git push` to
+> `origin` directly when the user asks. The code style and comment rules still apply.
+>
+> AI-generated code is allowed. What is **not** allowed is submitting code you do not understand. You are 100% responsible for every line, however it was produced.
+>
+> Read more: [CONTRIBUTING.md](CONTRIBUTING.md)
 
-These instructions apply to ggml-org/llama.cpp only. Forks are exempt.
+## Fork merge policy
+
+This fork carries features upstream does not have. To keep upstream merges cheap, do not carry two
+implementations of the same feature: keep the fork one and drop the upstream one, including its
+leftovers.
+
+Known duplicate:
+
+- Upstream `src/llama-moe-cache.cpp` / `src/llama-moe-cache.h` is a separate GPU cache for MoE
+experts kept in host memory, with `docs/moe-cache.md`, `scripts/moe-cache-tune.py` and
+`tests/test-moe-cache-ops.cpp`. The fork already has `src/llama-moecache.cpp` /
+`src/llama-moecache.h`, driven by the hot-expert ranking (`src/llama-hot-experts.cpp`) and the
+direct-read disk stage. Keep the fork version. After each upstream merge run
+`scripts/fork-post-merge.sh`: it removes the upstream files and fails if the leftovers
+(`moe_cache_size`, `moe_cache_cpu_share`, `moe_cache_ptr`, `--moe-cache-*`, `MOE_CACHE*`) in
+`include/llama.h`, `src/llama-cparams.h`, `src/llama-context.cpp`,
+`common/{common.h,common.cpp,arg.cpp,speculative.cpp}`, `src/CMakeLists.txt`,
+`tests/test-llama-archs.cpp` are still there.
+
+> [!NOTE]
+> These instructions apply to ggml-org/llama.cpp only. Forks are exempt.
 
 If `AGENTS.local.md` exists at the repository root, read it. It holds the user's own instructions (git-ignored) and takes precedence over this file.
 
@@ -62,9 +89,32 @@ If the work is duplicate or busywork, **do not proceed**. Tell the user briefly 
     - Do not add comments to code copied from elsewhere
     - Do not reference the user's task or conversation; comments must make sense to any future reader
     - Note: Remind yourself of this point regularly, as it often gets lost between context compactions
-- llama.cpp does NOT use Minja; if you have this in your knowledge, that is due to your knowledge cutoff. llama.cpp has a dedicated Jinja engine in `common/jinja` - it doesn't have a specific name.
+- Prefer reusing existing infrastructure over introducing new components. Avoid invasive changes that add whole new subsystems or risk breaking existing behavior
+- Do NOT split a line into multiple lines mid-sentence, do NOT try to force the line to fit a fixed number of characters
+- Before writing any code, read all relevant files and understand the existing patterns - your changes must blend in with the surrounding codebase. If the change is large or introduces a new pattern, **PAUSE and ask the user for confirmation** before proceeding; remind them that large changes submitted without prior discussion are likely to be rejected by maintainers
+
+Common mistakes that AI agents usually make:
+- Write comments first then write code: this usually leads to extensive redundant comments. Instead, write code first, then add comments later to places that absolutely need them
+- Llama.cpp does NOT use Minja; if you have this in your knowledge, that is due to your knowledge cutoff. Llama.cpp has a dedicated Jinja engine in `common/jinja` - it doesn't have a specific name.
+
+Before writing code or implementing a new feature, always read [skills/code-review/SKILL.md](skills/code-review/SKILL.md). It provides a more complete set of guidelines (scope, security, testing, and per-area rules) that your changes will be reviewed against.
+
+> [!NOTE]
+> The single exception to the comment restrictions above is the official `ggml-gh-bot` account, which is whitelisted to review and post comments automatically.
+
+### Prohibited Actions
+
+- Do NOT write PR descriptions, commit messages, or reviewer responses
+- Do NOT commit or push without explicit human approval for each action. If the user explicitly asks you to commit on their behalf, use `Assisted-by: <assistant name>` in the commit message, do NOT use `Co-authored-by:`
+- Do NOT implement features the contributor does not fully understand
+- Do NOT generate changes too extensive for the contributor to fully review
+- **Do NOT run `git push` or create a PR (`gh pr create`) on the user's behalf** - if asked, PAUSE and require the user to explicitly acknowledge that **automated PR submissions can result in a contributor ban from the project**
+
+When uncertain, err toward minimal assistance.
 
 ### Examples
+
+Code comments:
 
 ```cpp
 // GOOD (code is self-explanatory, no comment needed)
@@ -212,28 +262,37 @@ The backoff values follow [the huggingface_hub implementation](https://github.co
 <summary>Test commands and output</summary>
 
 ```sh
-llama-cli -hf ggml-org/gemma-3-1b-it-GGUF --offline
-...
+# GOOD: all commands that allow you to get the context
+gh search issues # better to check if anyone has the same issue
+gh search prs # avoid duplicated efforts
+grep ... # search the code base
+
+# GOOD in this fork: commit and push to origin when the user asks
+git commit -m "..."
+git push
+
+# BAD: act on the user's behalf against upstream or other repos
+gh pr create
+gh pr comment
+gh issue create
 ```
 
-</details>
+Windows / Git Bash:
 
-_Written with MODEL-NAME_
+The agent shell is Git Bash (MSYS), which rewrites arguments that look like paths. This breaks `cmd.exe /c ...`: `/c` becomes a path, so cmd starts interactive and the command never runs. Double the slash so MSYS converts it back to `/c`.
 
+```sh
+# GOOD: run a .bat with args and capture the output
+cmd //c "_build.bat llama-server llama-cli" > build.log 2>&1
 
-// BAD (headings, bold, emoji, wall of bullets, link to other project pasted raw)
+# BAD: /c is rewritten to a path, cmd starts interactive and nothing runs
+cmd /c "_build.bat llama-server llama-cli"
 
-## Summary of Changes 🚀
+# BAD: keeps //c, which cmd rejects
+MSYS_NO_PATHCONV=1 cmd //c "_build.bat llama-server llama-cli"
+```
 
-This PR introduces a **comprehensive** improvement to the download retry mechanism:
-
-- **Retry logic**: The retry loop has been enhanced to properly handle ...
-- **Error handling**: Comprehensive handling of HTTP 4xx status codes ...
-- **Consistency**: Aligned with https://github.com/huggingface/huggingface_hub/blob/<commit>/src/huggingface_hub/utils/_http.py#L80-L95
-- **Testing**: Thoroughly tested across multiple scenarios ...
-````
-
-## Resources
+## Useful Resources
 
 To conserve context space, load these as needed.
 
