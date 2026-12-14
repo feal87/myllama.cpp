@@ -1,5 +1,7 @@
 #include "argsort.cuh"
 
+#include <cstdlib>
+
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
     // strided_iterator was added in CCCL 3.1
@@ -30,9 +32,18 @@ static __global__ void init_offsets(int * offsets, const int ncols, const int nr
 
 // returns the suggested maximum number of rows to process at once, given the temporary buffer bytes per row
 int ggml_cuda_chunk_nrows(const size_t row_bytes, const int64_t nrows) {
-    // process rows in chunks up to approximately this size (currently 64MB)
-    // to avoid excessive temporary buffers memory usage
-    const int chunk_bytes = 1 << 26;
+    // the CUB argsort keeps four ncols*nrows buffers live at once, so cap the
+    // chunk to bound the workspace (overridable with GGML_CUDA_ARGSORT_CHUNK_MB).
+    // Batching only changes the row split, the result is identical.
+    static const int chunk_bytes = [] {
+        if (const char * env = getenv("GGML_CUDA_ARGSORT_CHUNK_MB")) {
+            const int mb = atoi(env);
+            if (mb > 0) {
+                return mb << 20;
+            }
+        }
+        return 1 << 23;
+    }();
 
     // calculate how many rows will fit in one chunk (must be at least one)
     const int chunk_nrows = std::max((int) (chunk_bytes / row_bytes), 1);

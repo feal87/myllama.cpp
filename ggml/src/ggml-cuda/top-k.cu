@@ -1,6 +1,9 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
 #    if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -317,6 +320,39 @@ static void top_k_argsort_cuda(
     }
 }
 
+// Benchmark-only selector for ggml_cuda_op_top_k(). Unset uses the shape-based
+// dispatch below. Kept so bench-topk.py can force a single path.
+enum ggml_cuda_top_k_impl {
+    GGML_CUDA_TOP_K_IMPL_AUTO = 0,
+    GGML_CUDA_TOP_K_IMPL_DEVICETOK,
+    GGML_CUDA_TOP_K_IMPL_ARGSORT_CUB,
+    GGML_CUDA_TOP_K_IMPL_ARGSORT_BITONIC,
+    GGML_CUDA_TOP_K_IMPL_RADIX,
+};
+
+static ggml_cuda_top_k_impl ggml_cuda_top_k_impl_from_env() {
+    static const ggml_cuda_top_k_impl impl = [] {
+        const char * env = getenv("GGML_CUDA_TOPK_IMPL");
+        if (env == nullptr) {
+            return GGML_CUDA_TOP_K_IMPL_AUTO;
+        }
+        if (strcmp(env, "devicetok") == 0) {
+            return GGML_CUDA_TOP_K_IMPL_DEVICETOK;
+        }
+        if (strcmp(env, "argsort") == 0) {
+            return GGML_CUDA_TOP_K_IMPL_ARGSORT_CUB;
+        }
+        if (strcmp(env, "bitonic") == 0) {
+            return GGML_CUDA_TOP_K_IMPL_ARGSORT_BITONIC;
+        }
+        if (strcmp(env, "radix") == 0) {
+            return GGML_CUDA_TOP_K_IMPL_RADIX;
+        }
+        return GGML_CUDA_TOP_K_IMPL_AUTO;
+    }();
+    return impl;
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -332,6 +368,31 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+    switch (ggml_cuda_top_k_impl_from_env()) {
+        case GGML_CUDA_TOP_K_IMPL_DEVICETOK:
+#ifdef CUB_TOP_K_AVAILABLE
+            for (int64_t i = 0; i < nrows; i++) {
+                top_k_cub(pool, src0_d + i * ncols, dst_d + i * k, ncols, k, stream);
+            }
+            return;
+#else
+            GGML_ABORT("GGML_CUDA_TOPK_IMPL=devicetok requires CCCL >= 3.4.3");
+            break;
+#endif
+        case GGML_CUDA_TOP_K_IMPL_ARGSORT_CUB:
+            top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, true, stream);
+            return;
+        case GGML_CUDA_TOP_K_IMPL_ARGSORT_BITONIC:
+            top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
+            return;
+        case GGML_CUDA_TOP_K_IMPL_RADIX:
+            top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+            return;
+        case GGML_CUDA_TOP_K_IMPL_AUTO:
+        default:
+            break;
+    }
 
     const int device = ggml_cuda_get_device();
 

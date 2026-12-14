@@ -69,6 +69,23 @@ extern "C" {
     GGML_API ggml_backend_buffer_type_t     ggml_backend_buffer_get_type      (ggml_backend_buffer_t buffer);
     GGML_API void                           ggml_backend_buffer_reset         (ggml_backend_buffer_t buffer);
 
+    //
+    // Backend buffer memory accounting (diagnostics)
+    //
+    // Buffers allocated through ggml_backend_buft_alloc_buffer while a tag is
+    // pushed are attributed to that tag. Tags nest; the innermost one wins and
+    // buffers allocated outside any tag go to "unlabeled". The registry tracks
+    // live buffers only (allocation minus free), so a report taken at a graph
+    // boundary reflects the current footprint. Cheap enough for lifecycle
+    // points, not for per-token use.
+    GGML_API void ggml_backend_mem_push(const char * tag);
+    GGML_API void ggml_backend_mem_pop (void);
+
+    // invoked once per live (buffer type, tag) pair; `bytes`/`count` are the
+    // live totals. buft -> device with ggml_backend_buft_get_device
+    typedef void (*ggml_backend_mem_cb)(ggml_backend_buffer_type_t buft, const char * tag, size_t bytes, size_t count, void * user_data);
+    GGML_API void ggml_backend_mem_foreach(ggml_backend_mem_cb cb, void * user_data);
+
     // tensor copy between different backends
     GGML_API void ggml_backend_tensor_copy  (const struct ggml_tensor * src, struct ggml_tensor * dst);
     GGML_API void ggml_backend_tensor_copy_n(const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
@@ -336,6 +353,20 @@ extern "C" {
     //
     typedef bool (*ggml_backend_sched_eval_callback)(struct ggml_tensor * t, bool ask, void * user_data);
 
+    // Called for every node of a split right before the split is computed, after
+    // the split inputs have been copied to the split backend. Lets a hook
+    // prepare host-side state that the node reads (e.g. stage MoE experts),
+    // without breaking the graph into chunks. The hook runs per node, so it must
+    // be cheap.
+    typedef void (*ggml_backend_sched_node_prepare_callback)(struct ggml_tensor * node, void * user_data);
+
+    // Called for every node of a split right after the split was computed, while
+    // the node buffers are still intact (the allocator may reuse a dead buffer
+    // in a later split). Lets a hook read computed outputs, e.g. measure a MoE
+    // expert's contribution, without breaking the graph into chunks. The hook
+    // runs per node, so it must be cheap.
+    typedef void (*ggml_backend_sched_node_computed_callback)(struct ggml_tensor * node, void * user_data);
+
     // Callback while copying input weights of a split
     // if the user returns false the scheduler simply copies the entire weight
     // the callback is called only for input weights in host buffers
@@ -357,6 +388,10 @@ extern "C" {
     // graph_size is the initial number of graph nodes, the scheduler grows to fit larger graphs
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
+
+    // release the compute buffers reserved by the scheduler without destroying the
+    // scheduler; the next graph allocation will reserve them again, possibly smaller
+    GGML_API void                 ggml_backend_sched_release_buffers(ggml_backend_sched_t sched);
 
     // Initialize backend buffers from a measure graph
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
@@ -391,6 +426,10 @@ extern "C" {
 
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+
+    // Set a callback to be called for every node before its split is computed
+    GGML_API void                 ggml_backend_sched_set_node_prepare_callback(ggml_backend_sched_t sched, ggml_backend_sched_node_prepare_callback callback, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_node_computed_callback(ggml_backend_sched_t sched, ggml_backend_sched_node_computed_callback callback, void * user_data);
 
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);

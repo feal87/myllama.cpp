@@ -20,6 +20,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <map>
+#include <mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -37,13 +40,111 @@ const char * ggml_backend_buft_name(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name(buft);
 }
 
+//
+// backend buffer memory accounting (diagnostics)
+//
+// Every buffer allocated through ggml_backend_buft_alloc_buffer is attributed
+// to the tag pushed by the caller (innermost wins). The live totals are kept in
+// a registry so a report can break the device/host footprint down by consumer
+// instead of lumping everything unaccounted together.
+
+struct ggml_backend_mem_entry {
+    ggml_backend_buffer_type_t buft = nullptr;
+    size_t bytes = 0;
+    size_t count = 0;
+};
+
+static std::mutex g_mem_mutex;
+static std::vector<std::string> g_mem_tag_names = { "unlabeled" };
+static std::unordered_map<std::string, uint32_t> g_mem_tag_ids = { { "unlabeled", 0 } };
+static std::map<std::pair<uintptr_t, uint32_t>, ggml_backend_mem_entry> g_mem_entries;
+// per-thread tag scope: concurrent context creation must not interleave tags
+static thread_local std::vector<uint32_t> g_mem_tag_stack;
+
+// g_mem_mutex held
+static uint32_t ggml_backend_mem_intern(const char * tag) {
+    if (tag == nullptr || tag[0] == '\0' || strcmp(tag, "unlabeled") == 0) {
+        return 0;
+    }
+    auto it = g_mem_tag_ids.find(tag);
+    if (it != g_mem_tag_ids.end()) {
+        return it->second;
+    }
+    const uint32_t id = (uint32_t) g_mem_tag_names.size();
+    g_mem_tag_names.push_back(tag);
+    g_mem_tag_ids.emplace(tag, id);
+    return id;
+}
+
+void ggml_backend_mem_push(const char * tag) {
+    std::lock_guard<std::mutex> lock(g_mem_mutex);
+    g_mem_tag_stack.push_back(ggml_backend_mem_intern(tag));
+}
+
+void ggml_backend_mem_pop(void) {
+    if (!g_mem_tag_stack.empty()) {
+        g_mem_tag_stack.pop_back();
+    }
+}
+
+static void ggml_backend_mem_register(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mem_mutex);
+    const uint32_t id = g_mem_tag_stack.empty() ? 0 : g_mem_tag_stack.back();
+    buffer->mem_tag_id = id;
+    ggml_backend_mem_entry & e = g_mem_entries[{ (uintptr_t) buffer->buft, id }];
+    e.buft   = buffer->buft;
+    e.bytes += buffer->size;
+    e.count += 1;
+}
+
+static void ggml_backend_mem_unregister(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || buffer->mem_tag_id == UINT32_MAX) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_mem_mutex);
+    auto it = g_mem_entries.find({ (uintptr_t) buffer->buft, buffer->mem_tag_id });
+    if (it != g_mem_entries.end()) {
+        it->second.bytes -= buffer->size;
+        it->second.count -= 1;
+        if (it->second.count == 0) {
+            g_mem_entries.erase(it);
+        }
+    }
+    buffer->mem_tag_id = UINT32_MAX;
+}
+
+void ggml_backend_mem_foreach(ggml_backend_mem_cb cb, void * user_data) {
+    if (cb == nullptr) {
+        return;
+    }
+    // snapshot under the lock, then call out: the callback may log (slow on Windows)
+    std::vector<std::pair<ggml_backend_buffer_type_t, std::string>> tags;
+    std::vector<ggml_backend_mem_entry>                             ents;
+    {
+        std::lock_guard<std::mutex> lock(g_mem_mutex);
+        tags.reserve(g_mem_entries.size());
+        ents.reserve(g_mem_entries.size());
+        for (const auto & kv : g_mem_entries) {
+            tags.emplace_back(kv.second.buft, g_mem_tag_names[kv.first.second]);
+            ents.push_back(kv.second);
+        }
+    }
+    for (size_t i = 0; i < tags.size(); ++i) {
+        cb(tags[i].first, tags[i].second.c_str(), ents[i].bytes, ents[i].count, user_data);
+    }
+}
+
 ggml_backend_buffer_t ggml_backend_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     GGML_ASSERT(buft);
-    if (size == 0) {
-        // return a dummy buffer for zero-sized allocations
-        return ggml_backend_buffer_init(buft, {}, NULL, 0);
-    }
-    return buft->iface.alloc_buffer(buft, size);
+    ggml_backend_buffer_t buffer = size == 0
+        // dummy buffer for zero-sized allocations
+        ? ggml_backend_buffer_init(buft, {}, NULL, 0)
+        : buft->iface.alloc_buffer(buft, size);
+    ggml_backend_mem_register(buffer);
+    return buffer;
 }
 
 // shared planning logic for allocating a list of tensors into one or more buffers of the given type
@@ -240,11 +341,12 @@ ggml_backend_buffer_t ggml_backend_buffer_init(
                void *                     context,
                size_t                     size) {
     ggml_backend_buffer_t buffer = new ggml_backend_buffer {
-        /* .interface = */ iface,
-        /* .buft      = */ buft,
-        /* .context   = */ context,
-        /* .size      = */ size,
-        /* .usage     = */ GGML_BACKEND_BUFFER_USAGE_ANY
+        /* .interface  = */ iface,
+        /* .buft       = */ buft,
+        /* .context    = */ context,
+        /* .size       = */ size,
+        /* .usage      = */ GGML_BACKEND_BUFFER_USAGE_ANY,
+        /* .mem_tag_id = */ UINT32_MAX,
     };
 
     return buffer;
@@ -258,6 +360,8 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
     if (buffer == NULL) {
         return;
     }
+
+    ggml_backend_mem_unregister(buffer);
 
     if (buffer->iface.free_buffer != NULL) {
         buffer->iface.free_buffer(buffer);
@@ -1250,6 +1354,12 @@ struct ggml_backend_sched {
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
 
+    ggml_backend_sched_node_prepare_callback callback_node_prepare;
+    void * callback_node_prepare_user_data;
+
+    ggml_backend_sched_node_computed_callback callback_node_computed;
+    void * callback_node_computed_user_data;
+
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
 
@@ -1351,6 +1461,15 @@ static int ggml_backend_sched_backend_id(ggml_backend_sched_t sched, ggml_backen
     return -1;
 }
 
+// A second backend with the same device type as the canonical CPU backend (the
+// last one) supports the same ops and buffer types, so it would shadow the CPU
+// during the automatic assignment. Such a backend is only reachable through an
+// explicit assignment.
+static bool ggml_backend_sched_is_extra_cpu(ggml_backend_sched_t sched, int backend_id) {
+    return backend_id >= 0 && backend_id != sched->n_backends - 1 &&
+           ggml_backend_dev_type(ggml_backend_get_device(sched->backends[backend_id])) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, const struct ggml_tensor * tensor, const struct ggml_tensor * op) {
     ggml_backend_buffer_t buffer = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
     if (buffer == NULL) {
@@ -1359,6 +1478,9 @@ static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, co
 
     // find highest prio backend that supports the buffer type and the op
     for (int i = 0; i < sched->n_backends; i++) {
+        if (ggml_backend_sched_is_extra_cpu(sched, i)) {
+            continue;
+        }
         if (ggml_backend_supports_buft(sched->backends[i], buffer->buft) &&
             ggml_backend_supports_op(sched->backends[i], op)) {
             return i;
@@ -1605,7 +1727,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
             int * node_backend_id = &tensor_backend_id(node);
             if (*node_backend_id != -1) {
-                if (*node_backend_id == sched->n_backends - 1) {
+                if (*node_backend_id == sched->n_backends - 1 || ggml_backend_sched_is_extra_cpu(sched, *node_backend_id)) {
                     // skip cpu (lowest prio backend)
                     cur_backend_id = -1;
                 } else {
@@ -1626,7 +1748,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
             int * node_backend_id = &tensor_backend_id(node);
             if (*node_backend_id != -1) {
-                if (*node_backend_id == sched->n_backends - 1) {
+                if (*node_backend_id == sched->n_backends - 1 || ggml_backend_sched_is_extra_cpu(sched, *node_backend_id)) {
                     // skip cpu (lowest prio backend)
                     cur_backend_id = -1;
                 } else {
@@ -1647,7 +1769,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
             int * node_backend_id = &tensor_backend_id(node);
             if (*node_backend_id != -1) {
-                cur_backend_id = *node_backend_id;
+                cur_backend_id = ggml_backend_sched_is_extra_cpu(sched, *node_backend_id) ? -1 : *node_backend_id;
             } else if (cur_backend_id != -1) {
                 ggml_backend_sched_set_if_supported(sched, node, cur_backend_id, node_backend_id);
             }
@@ -1663,7 +1785,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
             int * node_backend_id = &tensor_backend_id(node);
             if (*node_backend_id != -1) {
-                cur_backend_id = *node_backend_id;
+                cur_backend_id = ggml_backend_sched_is_extra_cpu(sched, *node_backend_id) ? -1 : *node_backend_id;
             } else if (cur_backend_id != -1) {
                 ggml_backend_sched_set_if_supported(sched, node, cur_backend_id, node_backend_id);
             }
@@ -1688,6 +1810,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             // unassigned node: find the backend with the most supported inputs
             int n_supported_best = -1;
             for (int b = 0; b < sched->n_backends; b++) {
+                if (ggml_backend_sched_is_extra_cpu(sched, b)) {
+                    continue;
+                }
                 if (ggml_backend_supports_op(sched->backends[b], node)) {
                     int n_supported = 0;
                     for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -1769,6 +1894,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         // if the node is still unassigned, assign it to the first backend that supports it
         for (int b = 0; b < sched->n_backends && *cur_backend_id == -1; b++) {
+            if (ggml_backend_sched_is_extra_cpu(sched, b)) {
+                continue;
+            }
             ggml_backend_sched_set_if_supported(sched, node, b, cur_backend_id);
         }
         GGML_ASSERT(*cur_backend_id != -1);
@@ -2356,6 +2484,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    // a split on the blocking CPU backend leaves the GPU idle for its whole duration.
+    // launch the leading nodes of the next split that do not depend on this split's
+    // outputs before blocking, so the two overlap. for MoE this prefix is the
+    // VRAM-resident expert chain, which is independent of the host expert chain.
+    std::vector<int> launched(sched->n_splits, 0);
+    std::unordered_set<const ggml_tensor *> computed;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
@@ -2394,10 +2529,81 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        // early launch: start the next split's independent prefix while this split blocks
+        if (!sched->callback_eval && split_backend_id == sched->n_backends - 1 &&
+                split_id + 1 < sched->n_splits) {
+            struct ggml_backend_sched_split * next = &splits[split_id + 1];
+            const int next_backend_id = next->backend_id;
+
+            if (next_backend_id != split_backend_id) {
+                // tensors this split produces, and the next split's pending inputs, are not ready
+                std::unordered_set<const ggml_tensor *> blocked;
+                for (int j = 0; j < split->graph.n_nodes; j++) {
+                    blocked.insert(split->graph.nodes[j]);
+                }
+                for (int i = 0; i < next->n_inputs; i++) {
+                    blocked.insert(tensor_copy(next->inputs[i], next_backend_id, sched->cur_copy));
+                }
+
+                std::unordered_set<const ggml_tensor *> prefix;
+                int n_prefix = 0;
+                for (; n_prefix < next->graph.n_nodes; n_prefix++) {
+                    const ggml_tensor * node = next->graph.nodes[n_prefix];
+
+                    bool ready = true;
+                    for (int s = 0; s < GGML_MAX_SRC && ready; s++) {
+                        const ggml_tensor * src = node->src[s];
+                        if (src == nullptr) {
+                            continue;
+                        }
+                        const ggml_tensor * base = src->view_src ? src->view_src : src;
+
+                        // depends on a tensor this split does not have yet
+                        if (blocked.count(src) || blocked.count(base)) {
+                            ready = false;
+                        } else if (src->op == GGML_OP_NONE) {
+                            // weights and already copied inputs are leaves
+                        } else if (computed.count(src) || computed.count(base) ||
+                                   prefix.count(src) || prefix.count(base)) {
+                            // produced earlier, or by this prefix
+                        } else {
+                            ready = false;
+                        }
+                    }
+
+                    if (!ready) {
+                        break;
+                    }
+                    prefix.insert(node);
+                }
+
+                if (n_prefix > 0) {
+                    struct ggml_cgraph gv = ggml_graph_view(&next->graph, 0, n_prefix);
+                    const enum ggml_status ec = ggml_backend_graph_compute_async(sched->backends[next_backend_id], &gv);
+                    if (ec != GGML_STATUS_SUCCESS) {
+                        return ec;
+                    }
+                    launched[split_id + 1] = n_prefix;
+                }
+            }
+        }
+
+        // host-side preparation of the nodes, after their inputs were copied to the
+        // split backend: used to stage MoE experts for host-resident weights
+        if (sched->callback_node_prepare) {
+            for (int j = 0; j < split->graph.n_nodes; j++) {
+                sched->callback_node_prepare(split->graph.nodes[j], sched->callback_node_prepare_user_data);
+            }
+        }
+
         if (!sched->callback_eval) {
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
-            if (ec != GGML_STATUS_SUCCESS) {
-                return ec;
+            // the leading nodes may already have been launched while a previous split was blocking
+            struct ggml_cgraph gv = ggml_graph_view(&split->graph, launched[split_id], split->graph.n_nodes);
+            if (gv.n_nodes > 0) {
+                enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
+                if (ec != GGML_STATUS_SUCCESS) {
+                    return ec;
+                }
             }
         } else {
             // similar to ggml_backend_compare_graph_backend
@@ -2433,9 +2639,21 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        // host-side read of the nodes that just computed, before a later split
+        // reuses their buffers. The hook runs per node, so it must be cheap
+        if (sched->callback_node_computed) {
+            for (int j = 0; j < split->graph.n_nodes; j++) {
+                sched->callback_node_computed(split->graph.nodes[j], sched->callback_node_computed_user_data);
+            }
+        }
+
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+        }
+
+        for (int j = 0; j < split->graph.n_nodes; j++) {
+            computed.insert(split->graph.nodes[j]);
         }
 
         prev_backend_id = split_backend_id;
@@ -2602,6 +2820,14 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched);
 }
 
+void ggml_backend_sched_release_buffers(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    // the caller must guarantee no graph is in flight before the buffers go away
+    ggml_backend_sched_synchronize(sched);
+    ggml_gallocr_release_buffers(sched->galloc);
+    ggml_backend_sched_reset(sched);
+}
+
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     // reset state for the next run
@@ -2703,6 +2929,18 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_node_prepare_callback(ggml_backend_sched_t sched, ggml_backend_sched_node_prepare_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_node_prepare = callback;
+    sched->callback_node_prepare_user_data = user_data;
+}
+
+void ggml_backend_sched_set_node_computed_callback(ggml_backend_sched_t sched, ggml_backend_sched_node_computed_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_node_computed = callback;
+    sched->callback_node_computed_user_data = user_data;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
