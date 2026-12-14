@@ -7,7 +7,6 @@
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
-#include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -18,7 +17,10 @@
 
 struct llama_model;
 class llama_batch_allocr;
+class llama_hot_expert_cache;
 class llama_moe_cache;
+class llama_dense_vram;
+class llama_disk_stage;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -62,6 +64,12 @@ struct llama_context {
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
+
+    llama_expert_stats get_expert_stats() const;
+
+    // expert-tier stats report: the totals funnel, then the VRAM, RAM and disk
+    // sections from fastest tier to slowest
+    void print_expert_report();
 
     ggml_backend_sched_t get_sched() const;
 
@@ -181,6 +189,11 @@ struct llama_context {
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
+    size_t state_seq_get_size_range(llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags);
+
+    size_t state_seq_get_data_range(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags);
+    size_t state_seq_set_data_range(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags);
+
     bool state_load_file(
             const char * filepath,
            llama_token * tokens_out,
@@ -213,6 +226,57 @@ struct llama_context {
     void perf_reset();
 
     llama_memory_breakdown memory_breakdown() const;
+
+    // diagnostic: log one line per device (and host) with the free/total device
+    // memory and the attributed consumers (model, KV context, compute buffers,
+    // MoE expert cache pool, CUDA scratch pools, cuBLAS workspaces). `tag`
+    // identifies the call site in the log
+    void memory_report(const char * tag) const;
+
+    // --moe-expert-cache*: release / re-reserve the device pool of the MoE
+    // expert cache so its VRAM can serve another consumer (e.g. the mmproj) and
+    // be restored afterwards. suspend() must be called with no graph in flight.
+    // Both are no-ops when the cache is disabled.
+    bool moe_cache_suspend();
+    bool moe_cache_resume();
+    uint64_t moe_cache_budget_bytes() const;
+    ggml_backend_dev_t moe_cache_device() const;
+
+    // switch the VRAM between the prefill compute buffers and the MoE cache pool
+    // (no-op unless the swap is enabled and the side actually changes)
+    void vram_swap(bool to_prefill);
+    // device bytes the MoE cache reclaims when the prefill compute buffer is
+    // released (pp size - tg size on the cache's device, 0 when unavailable)
+    uint64_t vram_reclaim_bytes() const;
+
+    // the CUDA backend of the MoE device, or null when the cache is off or the
+    // backend does not expose the scratch procs (non-CUDA)
+    ggml_backend_t moe_backend() const;
+
+    // device bytes held by the CUDA scratch pools and cuBLAS workspaces on the
+    // MoE device (0 when unavailable)
+    uint64_t moe_device_scratch_bytes() const;
+
+    // device bytes the MoE budget must leave aside for the CUDA scratch. Until
+    // the first decode has grown the scratch, its peak is unknown, so a
+    // one-time guard (kMoeScratchReserve) is used and later trimmed away
+    uint64_t moe_scratch_target_bytes() const;
+
+    // what the scratch actually costs the budget right now: the target or the
+    // already reserved pool, whichever is larger (the reserve rounds up to the
+    // VMM granularity)
+    uint64_t moe_scratch_charge_bytes() const;
+
+    // make sure the scratch pools can cover `bytes` before a graph runs; false
+    // means the device is full and the MoE pool has to give room back
+    bool moe_reserve_scratch(uint64_t bytes);
+
+    // release the scratch reserved above its high-water mark (see trim())
+    uint64_t moe_trim_scratch();
+
+    // forget the scratch high-water mark so the next trim releases it (used at
+    // the prefill/decode boundaries so each phase pays only for its own peak)
+    void moe_reset_scratch_peak();
 
     //
     // training
@@ -280,6 +344,10 @@ public:
     // can reuse the llm_graph_result instance of the context (for example to update a memory module)
     llm_graph_result * get_gf_res_reserve() const;
 
+    // reset the lazy KV ladder to its first (highest precision) rung and drop
+    // the cached graphs, since the cache layout changed outside of a decode
+    bool reset_lazy_quant();
+
     // returns the result of ggml_backend_sched_graph_compute_async execution
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
@@ -289,8 +357,24 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // flush the accumulated --expert-profile record to disk
+    void flush_expert_profile();
+
+    // select the expert base set for the current turn's tool names
+    void set_expert_base_tools(const char * const * tools, size_t n_tools);
+    bool set_expert_base_fence();
+
 private:
     llm_graph_result * get_gf_res_prev();
+
+    // measure the decode graph with the active MoE cache and update the cache's
+    // decode-time budget so the reclaimed prefill memory matches the real decode
+    // compute buffer (the cache chain grows it); no-op when the layout is
+    // unchanged
+    void moe_cache_update_budget();
+
+    // vram_reclaim_bytes() against an explicit per-backend decode size
+    uint64_t vram_reclaim_bytes(const std::vector<size_t> & tg_sizes) const;
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -333,6 +417,9 @@ private:
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
     size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
+    size_t state_seq_write_range_data(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags);
+    size_t state_seq_read_range_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags);
+
     //
     // members
     //
@@ -341,13 +428,85 @@ private:
 
     llama_cparams cparams;
 
+    // --pin-hot-experts N / --hot-experts-prefetch / --moe-expert-cache*: the
+    // shared router-observation (ranking) engine. mlock'ing only when
+    // n_pin_hot_experts > 0 (0 = ranking-only, e.g. the MoE VRAM tier without
+    // pinning). Null when all of them are disabled or a custom cb_eval was given
+    std::unique_ptr<llama_hot_expert_cache> hot_experts;
+
+    // report counter for the totals section of the expert-tier report
+    uint64_t n_expert_reports = 0;
+
+    // --moe-expert-cache*: GPU-resident cache for host-offloaded MoE experts
+    // (null when disabled or when the model has no cacheable layer)
+    std::unique_ptr<llama_moe_cache> moe_cache;
+
+    // --dense-vram-tensors: host-resident dense weights promoted to the same
+    // device pool for decode, restored to host memory for prefill (null when
+    // disabled, when no tensor matches, or when there is no MoE cache device)
+    std::unique_ptr<llama_dense_vram> dense_vram;
+
+    // VRAM swap between the prefill compute buffers and the MoE expert cache:
+    // enabled automatically when a MoE cache is configured and n_ubatch > 1.
+    // Prefill keeps the compute buffers (the cache pool is suspended); decode
+    // keeps the cache pool (the prefill-sized compute buffers are released).
+    // vram_prefill_mode is the current side of the swap; the start-up state is
+    // prefill (both are allocated, as before this feature)
+    bool vram_swap_enabled = false;
+    bool vram_prefill_mode = false;
+    // compute buffer sizes measured at context creation: the prefill worst case
+    // and the single-token case. Their difference is the decode-time budget the
+    // MoE cache reclaims when the prefill buffers are released
+    std::vector<size_t> backend_buf_pp_size;
+    std::vector<size_t> backend_buf_tg_size;
+
+    // layout generation of the MoE cache that backend_buf_tg_size was last
+    // measured against (see moe_cache_update_budget)
+    uint32_t moe_cache_measured_gen = 0;
+
+    // false until the first decode has grown the CUDA scratch to its real peak;
+    // while false the budget keeps kMoeScratchReserve aside and the scratch is
+    // trimmed back once the peak is known (see moe_scratch_target_bytes)
+    bool moe_scratch_measured = false;
+    // the decode-phase scratch peak, measured after the first decode graph. The
+    // scratch high-water is reset at every prefill/decode boundary so the
+    // prefill peak (tens of MiB) is not charged to decode (KiB)
+    uint64_t moe_decode_scratch = 0;
+    // set when the pool has been resumed for the first decode: the scratch is
+    // measured and trimmed after that graph completes
+    bool moe_scratch_measure_pending = false;
+
+    // --load-mode dio: direct-read streaming of the MoE expert weights into a
+    // pinned host slab and a per-layer decode cache (null when not requested)
+    std::unique_ptr<llama_disk_stage> disk_stage;
+
+    // single-token decode ubatches feed the hot-expert ranking (RAM pin tier /
+    // VRAM MoE tier), so their top-k expert selection is observed after the
+    // graph compute instead of through the mid-graph eval callback
+    bool hot_observe_decode = false;
+
+    // ffn_moe_topk-<il> tensors of the current decode graph, kept alive
+    // (GGML_TENSOR_FLAG_OUTPUT) so llama_hot_expert_cache::observe_decode can
+    // read the routed ids after the compute. Indexed by layer id; null when the
+    // layer has no registered MoE topk in the last decode graph build
+    std::vector<ggml_tensor *> hot_topk_tensors;
+
+    // n_tokens of the previous ubatch processed by process_ubatch (0 = none
+    // yet). In the llama-server np = 1 flow decode ubatches are strictly
+    // single-token, so a decode ubatch followed by a multi-token (prefill)
+    // ubatch marks the start of a new prompt: the expert tiers are then reset
+    // for it (see llama_hot_expert_cache::on_prompt_begin / llama_moe_cache)
+    int64_t prev_ubatch_n_tokens = 0;
+
+    // last time the periodic expert-tier stats report was printed (us)
+    int64_t t_experts_stats_us = 0;
+
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
-    llama_moe_cache_ptr moe_cache;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
@@ -438,6 +597,8 @@ private:
     int32_t n_reallocs_diff = 0;
 
     ggml_backend_t backend_cpu = nullptr;
+    // split-hot: second CPU backend hosting the cold MoE pass (owned by backends)
+    ggml_backend_t backend_cpu_split = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
     // training

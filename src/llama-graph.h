@@ -101,6 +101,8 @@ struct llama_cross {
 };
 
 struct llm_graph_params;
+class  llama_moe_cache;
+class  llama_disk_stage;
 
 //
 // llm_graph_input
@@ -897,12 +899,21 @@ struct llm_graph_params {
 
     ggml_backend_sched_t sched;
     ggml_backend_t backend_cpu;
+    // split-hot: second CPU backend that hosts the cold expert pass, so the
+    // scheduler runs it in its own split after the hot pass. Null when off
+    ggml_backend_t backend_cpu_split = nullptr;
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
-    const llama_moe_cache        * moe_cache;
+    const llama_moe_cache        * moe_cache = nullptr; // GPU MoE expert cache (null when disabled)
+    const llama_disk_stage       * disk_stage = nullptr; // direct-read staging of MoE experts (null when disabled)
+    // layout build count of moe_cache (0 when disabled/inactive): decode graphs
+    // embed the cache tensors and the per-layer slot counts, so a per-prompt
+    // layout rebuild must invalidate the graph reuse even though the moe_cache
+    // pointer itself is unchanged
+    uint32_t moe_cache_gen = 0;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1010,7 +1021,14 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            // the MoE expert cache changes the graph topology: activation (cache
+            // goes from inactive to active) and every per-prompt layout rebuild add
+            // the VRAM mul_mat_id chain / change the cache tensor shapes, so a
+            // reused decode graph would keep running the stale (or freed) chain
+            moe_cache == other.moe_cache &&
+            moe_cache_gen == other.moe_cache_gen &&
+            disk_stage == other.disk_stage;
     }
 };
 
@@ -1127,6 +1145,10 @@ struct llm_graph_qkv {
     ggml_tensor * v; // [n_embd_head, n_head_kv, n_tokens]
 };
 
+// builds the shared-expert branch on the MoE input; called by build_moe_ffn
+// after the routed-expert host chain, before the VRAM cache chain
+using llm_graph_build_shexp_fn = std::function<ggml_tensor *(ggml_tensor * cur)>;
+
 struct llm_graph_amax_src1 {
     ggml_tensor * res;     // cur rescaled
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
@@ -1174,12 +1196,14 @@ struct llm_graph_context {
     ggml_backend_sched_t sched;
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
+    ggml_backend_t backend_cpu_split; // split-hot cold pass backend (null when off)
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
-    const llama_moe_cache        * moe_cache;
+    const llama_moe_cache        * moe_cache = nullptr; // GPU MoE expert cache (null when disabled)
+    const llama_disk_stage       * disk_stage = nullptr; // direct-read staging of MoE experts (null when disabled)
 
     const llama_hadamard * hdmd;
 
@@ -1235,14 +1259,12 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
-    // do mat_mul_id, while optionally apply lora and the weight scale
-    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
+    // do mat_mul_id, while optionally apply lora and per-expert scale
     ggml_tensor * build_lora_mm_id(
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
-              ggml_tensor * slots  = nullptr,
-                     bool   cached = true) const;
+              ggml_tensor * w_s = nullptr) const;
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
@@ -1311,6 +1333,7 @@ struct llm_graph_context {
              ggml_tensor * probs_in = nullptr,
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
+             llm_graph_build_shexp_fn build_shexp = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
 
@@ -1336,6 +1359,7 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * gate_up_exps_b = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
+             llm_graph_build_shexp_fn build_shexp = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
 

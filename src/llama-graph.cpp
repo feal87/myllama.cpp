@@ -2,10 +2,11 @@
 
 #include "llama-impl.h"
 #include "llama-model.h"
-#include "llama-moe-cache.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
+#include "llama-moecache.h"
+#include "llama-disk-stage.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1801,11 +1802,13 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     rope_type        (hparams.rope_type),
     sched            (params.sched),
     backend_cpu      (params.backend_cpu),
+    backend_cpu_split(params.backend_cpu_split),
     cvec             (params.cvec),
     loras            (params.loras),
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    disk_stage       (params.disk_stage),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -1989,18 +1992,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
           ggml_tensor * ids,
-          ggml_tensor * slots,
-                 bool   cached) const {
-    ggml_tensor * w_s = get_weight_scale(w);
+          ggml_tensor * w_s) const {
+    ggml_tensor * w_scale = w_s != nullptr ? w_s : get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
-        ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
-        ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w) : w, cur_mm, slots,
-            w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : w_s) : nullptr,
-            x_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : x_s) : nullptr);
+    ggml_tensor * res = ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_scale, x_s);
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
@@ -2390,6 +2387,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * probs_in,
          ggml_tensor * gate_up_exps,
          ggml_tensor * selected_experts_in,
+         llm_graph_build_shexp_fn build_shexp,
          ggml_tensor * post_exp_norm,
                float   post_exp_norm_eps) const {
     return build_moe_ffn(
@@ -2410,6 +2408,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         gate_up_exps,
         /* gate_up_exps_b */ nullptr,
         selected_experts_in,
+        build_shexp,
         post_exp_norm,
         post_exp_norm_eps
     );
@@ -2437,17 +2436,68 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps,
          ggml_tensor * gate_up_exps_b,
          ggml_tensor * selected_experts_in,
+         llm_graph_build_shexp_fn build_shexp,
          ggml_tensor * post_exp_norm,
                float   post_exp_norm_eps) const {
-    const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const bool weight_before_ffn = arch == LLM_ARCH_LLAMA4; // for llama4, we apply the sigmoid-ed weights before the FFN
+
+    // the layer input before it is reshaped for the expert mul_mat_ids, for the
+    // shared expert branch
+    ggml_tensor * cur_in = cur;
+
+    // direct-read staging: on multi-token ubatches use the layer's host staging
+    // tensors (filled from the model file right before this layer computes) in
+    // place of the mmap'd expert weights, so the host->VRAM offload copy sources
+    // resident memory instead of faulting the mapping. On a single-token ubatch
+    // use the layer's decode cache instead and remap the expert ids through its
+    // table (below). Only the plain separate gate/up/down layout without scales,
+    // biases or LoRA is staged.
+    // Gate the prefill staging on the ubatch size, not on cur->ne[1]: a layer can
+    // be fed a 1-token slice (this model's attention layer) inside a multi-token
+    // ubatch, and the staged weight is still the right source for it. The decode
+    // cache instead indexes one token through its table, so it needs exactly one
+    // input row: the last layer drops its non-output rows, which can leave the
+    // input empty (n_tokens == 0) and must fall back to the plain weights
+    const llama_disk_stage_cache_layer * dc = nullptr;
+    const llama_disk_stage_l2_layer *    lc = nullptr;
+    if (disk_stage != nullptr && il >= 0 &&
+            gate_up_exps == nullptr && gate_up_exps_b == nullptr &&
+            gate_exps != nullptr && up_exps != nullptr && down_exps != nullptr &&
+            gate_exps_b == nullptr && up_exps_b == nullptr && down_exps_b == nullptr &&
+            loras->empty()) {
+        if (this->n_tokens > 1) {
+            const llama_disk_stage_layer * ds = disk_stage->layer(il);
+            if (ds != nullptr) {
+                gate_exps = ds->gate;
+                up_exps   = ds->up;
+                down_exps = ds->down;
+            }
+        } else if (n_tokens == 1) {
+            // the decode cache needs the cold/hot split, and the split only
+            // handles the plain separate gate/up SILU layout. A layer that cannot
+            // split keeps the original weights, so no routed expert is silently
+            // dropped from the MoE
+            const bool split_ok = backend_cpu_split != nullptr && !weight_before_ffn &&
+                                  type_op == LLM_FFN_SILU;
+            lc = split_ok ? disk_stage->l2_layer(il) : nullptr;
+            dc = lc != nullptr ? disk_stage->cache_layer(il) : nullptr;
+            if (dc != nullptr) {
+                gate_exps = dc->gate;
+                up_exps   = dc->up;
+                down_exps = dc->down;
+            }
+        }
+    }
 
     ggml_tensor * logits = nullptr;
 
     if (probs_in == nullptr) {
         logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
+        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
+            ggml_prec_set_acc(logits, GGML_PREC_F32);
+        }
         cb(logits, "ffn_moe_logits", il);
     } else {
         logits = probs_in;
@@ -2533,7 +2583,29 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
     cb(selected_experts, "ffn_moe_topk", il);
 
+    // decode cache: the MoE reads the compact slot tensors, so its ids have to be
+    // mapped through the layer's table. The original ids stay the source for the
+    // gate weights below, and the eval callback still sees them under the
+    // "ffn_moe_topk-<il>" name
+    ggml_tensor * selected_experts_c = selected_experts;
+    if (dc != nullptr) {
+        selected_experts_c = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, dc->table, selected_experts), n_expert_used, n_tokens);
+        cb(selected_experts_c, "ffn_moe_topk_cached", il);
+    }
+
+    // L2 pool: the cold pass reads its own slot space, so it needs its own remap
+    ggml_tensor * selected_experts_l2 = selected_experts;
+    if (lc != nullptr) {
+        selected_experts_l2 = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, lc->table, selected_experts), n_expert_used, n_tokens);
+        cb(selected_experts_l2, "ffn_moe_topk_l2", il);
+    }
+
     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+        // TODO: Use scalar div instead when/if implemented
+        ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+        selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
         probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
     } else {
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
@@ -2542,12 +2614,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
 
-    if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
-        // the weights are indexed by the experts, the ids below select the adjugate experts
-        // TODO: Use scalar div instead when/if implemented
-        ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
-        selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
+    // cache-aware opportunistic dropping (--disk-stage-drop-fraction): the decode
+    // cache keeps a per-expert table, 1 for an expert kept this token and 0 for a
+    // cold, low-score one the fill dropped. The weight node is forced onto the
+    // CPU backend so its probs/ids become host split inputs: the disk stage reads
+    // them in the node-prepare callback to decide the drops before the read. The
+    // multiply then zeroes the dropped weights, so the norm_w pass below
+    // renormalizes over the kept experts only. The force is also what lets the
+    // probe read the scores, without a keep table. SOFTMAX_WEIGHT scales the
+    // selected weights themselves, so neither applies there (openai-moe only)
+    if (dc != nullptr && dc->force_weights_host &&
+            gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+        ggml_backend_sched_set_tensor_backend(sched, weights, backend_cpu);
+        if (dc->keep != nullptr) {
+            ggml_tensor * keep_sel = ggml_get_rows(ctx0, dc->keep, selected_experts); // [1, n_expert_used, n_tokens]
+            weights = ggml_mul(ctx0, weights, keep_sel);
+            cb(weights, "ffn_moe_weights_dropped", il);
+        }
     }
+
 
     if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
@@ -2594,18 +2679,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         selected_experts = build_inp_moe_ids(n_expert_used, n_tokens);
 
-        // host experts: compute the ids on the device, as the router ids are, because the MoE cache and the expert copy read them there
+        // host experts: compute the ids on the device, as the router ids are, because the expert copy reads them there
         if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
             selected_experts = ggml_cont(ctx0, selected_experts);
         }
     }
 
-    // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
+    // compute the expert input before the cache lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
-
-    // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2616,163 +2697,399 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(cur, "ffn_moe_weighted", il);
     }
 
-    // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
-    // ids are the selected experts, for the biases and scales
-    auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
-        ggml_tensor * up = nullptr;
-
-        if (gate_up_exps) {
-            // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
-            cb(gate_up, "ffn_moe_gate_up", il);
-
-            if (gate_up_exps_b) {
-                gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, ids);
-                cb(gate_up, "ffn_moe_gate_up_biased", il);
+    // GPU MoE expert cache (see llama-moecache.h): single-token decode on a
+    // layer whose gate/up/down experts are host-resident and cached in VRAM. A
+    // device-side mul_mat_id chain over the cache tensors serves the cached
+    // expert ids while the CPU chain (host weights) skips them; the two down
+    // projections are summed below, which is exact by construction. Both the
+    // fused gate_up and the separate gate/up layouts are handled. The device
+    // chain mirrors the host activation, including a swiglu clamp.
+    const llama_moe_cache_layer * mc = nullptr;
+    if (moe_cache && n_tokens == 1 && type_op == LLM_FFN_SILU &&
+            !weight_before_ffn && loras->empty() &&
+            !up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b) {
+        // A non-zero swiglu clamp (GLM5-Next, DeepSeek-V4, Maple, ...) is NOT a
+        // reason to keep a layer out of the cache: the device chain mirrors the
+        // host activation exactly (see the mc_swiglu lambda below). Keeping the
+        // layer out while still uploading its experts to the VRAM tier is what
+        // silently zeroed those experts: the host chain skips VRAM-served ids, so
+        // if the cache chain is not built for the layer those ids contribute
+        // nothing at all.
+        if (gate_up_exps && !gate_exps) {
+            mc = moe_cache->lookup(il); // fused layout
+            if (mc && !mc->fused) {
+                mc = nullptr;
             }
-
-            const int64_t n_ff = gate_up->ne[0] / 2;
-            cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
-            cb(cur, "ffn_moe_gate", il);
-            up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
-            cb(up, "ffn_moe_up", il);
-        } else {
-            // separate gate and up path
-            up = build_lora_mm_id(up_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
-            cb(up, "ffn_moe_up", il);
-
-            if (up_exps_b) {
-                up = ggml_add_id(ctx0, up, up_exps_b, ids);
-                cb(up, "ffn_moe_up_biased", il);
-            }
-
-            if (gate_exps) {
-                cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached); // [n_ff, n_expert_used, n_tokens]
-                cb(cur, "ffn_moe_gate", il);
-            } else {
-                cur = up;
-            }
-
-            if (gate_exps_b) {
-                cur = ggml_add_id(ctx0, cur, gate_exps_b, ids);
-                cb(cur, "ffn_moe_gate_biased", il);
+        } else if (gate_exps && up_exps) {
+            mc = moe_cache->lookup(il); // separate layout
+            if (mc && mc->fused) {
+                mc = nullptr;
             }
         }
+    }
 
-        const bool has_gate = gate_exps || gate_up_exps;
+    ggml_tensor * up = nullptr;
+    ggml_tensor * experts = nullptr;
 
-        switch (type_op) {
-            case LLM_FFN_SILU:
-                if (gate_exps) {
-                    if (il >= 0) {
-                        const float limit = hparams.swiglu_clamp_exp[il];
-                        constexpr float eps = 1e-6f;
-                        if (limit > eps) {
-                            if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) {
-                                cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
-                            } else {
-                                up = ggml_clamp(ctx0, up, -limit, limit);
-                                cb(up, "ffn_moe_up_clamped", il);
-                                ggml_tensor * gate_act = ggml_silu(ctx0, cur);
-                                cb(gate_act, "ffn_moe_silu", il);
-                                gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
-                                cb(gate_act, "ffn_moe_silu_clamped", il);
-                                cur = ggml_mul(ctx0, gate_act, up);
-                            }
-                            cb(cur, "ffn_moe_swiglu_limited", il);
-                            break;
+    // the (unweighted) layer input in the shape the expert mul_mat_ids consume;
+    // captured here because `cur` is clobbered by the gate/up results below
+    ggml_tensor * mc_inp = cur;
+
+    // split-hot: the disk decode cache exposes two static slot tables; compute
+    // the resident (hot) experts and the disk-backed (cold) experts in two host
+    // passes on two CPU backends, so the scheduler runs the cold pass in its own
+    // split after the hot one and the cold read overlaps the hot compute. Only
+    // the plain separate gate/up SILU layout is handled, and the cold pass
+    // mirrors the host activation, swiglu clamp included.
+    const bool split_host =
+        dc != nullptr && lc != nullptr && backend_cpu_split != nullptr && !weight_before_ffn && type_op == LLM_FFN_SILU;
+
+    // the decode fill picks the split or the synchronous path from this, so a
+    // layer that gets no cold pass never hands a batch to the worker
+    if (disk_stage != nullptr && il >= 0) {
+        disk_stage->set_split_cold(il, split_host);
+        if (!split_host && dc != nullptr && llama_disk_stage::split_trace_once()) {
+            LLAMA_LOG_INFO("%s: layer %d has no split-hot cold pass (split_host): %s%s%s%s\n",
+                    __func__, il,
+                    lc == nullptr ? "no L2 pool " : "",
+                    backend_cpu_split == nullptr ? "no split backend " : "",
+                    weight_before_ffn ? "weights before ffn " : "",
+                    type_op != LLM_FFN_SILU ? "not a silu expert ffn " : "");
+        }
+    }
+
+    if (gate_up_exps) {
+        // merged gate_up path: one mul_mat_id, then split into gate and up views
+        ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, selected_experts_c); // [n_ff*2, n_expert_used, n_tokens]
+        cb(gate_up, "ffn_moe_gate_up", il);
+
+        if (mc) {
+            // host chain: skip the experts served by the VRAM cache. In dio the
+            // ids are disk slots, so the skip table must be slot-indexed
+            // (host_table is expert-indexed and would be read out of range)
+            gate_up->src[3]       = dc != nullptr ? dc->slot_skip : mc->host_table;
+            gate_up->op_params[0] = dc != nullptr ? 0 : mc->n_slots;
+        }
+
+        if (gate_up_exps_b) {
+            gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, selected_experts);
+            cb(gate_up, "ffn_moe_gate_up_biased", il);
+        }
+
+        const int64_t n_ff = gate_up->ne[0] / 2;
+        cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
+        cb(cur, "ffn_moe_gate", il);
+        up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+        cb(up, "ffn_moe_up", il);
+    } else {
+        // separate gate and up path
+        up = build_lora_mm_id(up_exps, cur, selected_experts_c); // [n_ff, n_expert_used, n_tokens]
+        cb(up, "ffn_moe_up", il);
+
+        if (mc || split_host) {
+            up->src[3]       = dc != nullptr ? dc->slot_skip : mc->host_table;
+            up->op_params[0] = dc != nullptr ? 0 : mc->n_slots;
+        }
+
+        if (up_exps_b) {
+            up = ggml_add_id(ctx0, up, up_exps_b, selected_experts);
+            cb(up, "ffn_moe_up_biased", il);
+        }
+
+        if (gate_exps) {
+            cur = build_lora_mm_id(gate_exps, cur, selected_experts_c); // [n_ff, n_expert_used, n_tokens]
+            cb(cur, "ffn_moe_gate", il);
+
+            if (mc || split_host) {
+                cur->src[3]       = dc != nullptr ? dc->slot_skip : mc->host_table;
+                cur->op_params[0] = dc != nullptr ? 0 : mc->n_slots;
+            }
+        } else {
+            cur = up;
+        }
+
+        if (gate_exps_b) {
+            cur = ggml_add_id(ctx0, cur, gate_exps_b, selected_experts);
+            cb(cur, "ffn_moe_gate_biased", il);
+        }
+    }
+
+    const bool has_gate = gate_exps || gate_up_exps;
+
+    switch (type_op) {
+        case LLM_FFN_SILU:
+            if (gate_exps) {
+                if (il >= 0) {
+                    const float limit = hparams.swiglu_clamp_exp[il];
+                    constexpr float eps = 1e-6f;
+                    if (limit > eps) {
+                        if (arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT || (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4) {
+                            cur = ggml_swiglu_clamp(ctx0, cur, up, limit);
+                        } else {
+                            up = ggml_clamp(ctx0, up, -limit, limit);
+                            cb(up, "ffn_moe_up_clamped", il);
+                            ggml_tensor * gate_act = ggml_silu(ctx0, cur);
+                            cb(gate_act, "ffn_moe_silu", il);
+                            gate_act = ggml_clamp(ctx0, gate_act, -INFINITY, limit);
+                            cb(gate_act, "ffn_moe_silu_clamped", il);
+                            cur = ggml_mul(ctx0, gate_act, up);
                         }
+                        cb(cur, "ffn_moe_swiglu_limited", il);
+                        break;
                     }
                 }
+            }
 
-                if (has_gate) {
-                    cur = ggml_swiglu_split(ctx0, cur, up);
-                    cb(cur, "ffn_moe_swiglu", il);
-                } else {
-                    cur = ggml_silu(ctx0, cur);
-                    cb(cur, "ffn_moe_silu", il);
-                } break;
-            case LLM_FFN_SITU:
-                {
-                    // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
-                    GGML_ASSERT(has_gate);
-                    const float beta = hparams.situ_beta;
-                    const float lb   = hparams.situ_linear_beta;
+            if (has_gate) {
+                cur = ggml_swiglu_split(ctx0, cur, up);
+                cb(cur, "ffn_moe_swiglu", il);
+            } else {
+                cur = ggml_silu(ctx0, cur);
+                cb(cur, "ffn_moe_silu", il);
+            } break;
+        case LLM_FFN_SITU:
+            {
+                // situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * lb*tanh(up/lb)
+                GGML_ASSERT(has_gate);
+                const float beta = hparams.situ_beta;
+                const float lb   = hparams.situ_linear_beta;
 
-                    ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
-                    act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
-                    if (lb > 0.0f) {
-                        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
-                    }
-                    cur = ggml_mul(ctx0, act, up);
-                    cb(cur, "ffn_moe_situ", il);
-                } break;
-            case LLM_FFN_GELU:
-                if (has_gate) {
-                    cur = ggml_geglu_split(ctx0, cur, up);
-                    cb(cur, "ffn_moe_geglu", il);
-                } else {
-                    cur = ggml_gelu(ctx0, cur);
-                    cb(cur, "ffn_moe_gelu", il);
-                } break;
-            case LLM_FFN_SWIGLU_OAI_MOE:
-                {
-                    // TODO: move to hparams?
-                    constexpr float alpha = 1.702f;
-                    constexpr float limit = 7.0f;
-                    cur = ggml_swiglu_oai(ctx0, cur, up, alpha, limit);
-                    cb(cur, "ffn_moe_swiglu_oai", il);
-                } break;
-            case LLM_FFN_RELU:
-                if (has_gate) {
-                    cur = ggml_reglu_split(ctx0, cur, up);
-                    cb(cur, "ffn_moe_reglu", il);
-                } else {
-                    cur = ggml_relu(ctx0, cur);
-                    cb(cur, "ffn_moe_relu", il);
-                } break;
-            case LLM_FFN_RELU_SQR:
-                if (has_gate) {
-                    // TODO: add support for gated squared relu
-                    GGML_ABORT("fatal error: gated squared relu not implemented");
-                } else {
-                    cur = ggml_relu(ctx0, cur);
-                    cur = ggml_sqr(ctx0, cur);
-                    cb(cur, "ffn_moe_relu_sqr", il);
-                } break;
-            default:
-                GGML_ABORT("fatal error");
+                ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+                act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+                if (lb > 0.0f) {
+                    up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+                }
+                cur = ggml_mul(ctx0, act, up);
+                cb(cur, "ffn_moe_situ", il);
+            } break;
+        case LLM_FFN_GELU:
+            if (has_gate) {
+                cur = ggml_geglu_split(ctx0, cur, up);
+                cb(cur, "ffn_moe_geglu", il);
+            } else {
+                cur = ggml_gelu(ctx0, cur);
+                cb(cur, "ffn_moe_gelu", il);
+            } break;
+        case LLM_FFN_SWIGLU_OAI_MOE:
+            {
+                // TODO: move to hparams?
+                constexpr float alpha = 1.702f;
+                constexpr float limit = 7.0f;
+                cur = ggml_swiglu_oai(ctx0, cur, up, alpha, limit);
+                cb(cur, "ffn_moe_swiglu_oai", il);
+            } break;
+        case LLM_FFN_RELU:
+            if (has_gate) {
+                cur = ggml_reglu_split(ctx0, cur, up);
+                cb(cur, "ffn_moe_reglu", il);
+            } else {
+                cur = ggml_relu(ctx0, cur);
+                cb(cur, "ffn_moe_relu", il);
+            } break;
+        case LLM_FFN_RELU_SQR:
+            if (has_gate) {
+                // TODO: add support for gated squared relu
+                GGML_ABORT("fatal error: gated squared relu not implemented");
+            } else {
+                cur = ggml_relu(ctx0, cur);
+                cur = ggml_sqr(ctx0, cur);
+                cb(cur, "ffn_moe_relu_sqr", il);
+            } break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+
+    // TODO: this graph-level rescaling should only be applied when the corresponding backend does not support
+    //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
+    //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
+    //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
+    const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
+
+    llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
+
+    if (use_amax) {
+        amax_src1 = build_amax_src1_f16(cur);
+        cur = amax_src1.res;
+    }
+
+    experts = build_lora_mm_id(down_exps, cur, selected_experts_c); // [n_embd, n_expert_used, n_tokens]
+    cb(experts, "ffn_moe_down", il);
+
+    if (amax_src1.scale_s) {
+        experts = ggml_mul(ctx0, experts, amax_src1.scale_s);
+    }
+
+    if (mc || split_host) {
+        experts->src[3]       = dc != nullptr ? dc->slot_skip : mc->host_table;
+        experts->op_params[0] = dc != nullptr ? 0 : mc->n_slots;
+        // this is the final host projection: its cached rows feed the add with
+        // the device result, so they must be zeroed. Gate/up rows are dead
+        // (the down mul_mat_id skips the same experts) and stay untouched.
+        experts->op_params[2] = 1;
+    }
+
+    if (split_host) {
+        // keep the hot chain (and the get_rows that produces the remapped ids)
+        // on the hot backend, so the split after it is the VRAM cache chain
+        ggml_backend_sched_set_tensor_backend(sched, selected_experts_c, backend_cpu);
+        if (selected_experts_c->src[0] != nullptr) {
+            ggml_backend_sched_set_tensor_backend(sched, selected_experts_c->src[0], backend_cpu);
         }
+        ggml_backend_sched_set_tensor_backend(sched, experts, backend_cpu);
+    }
 
-        // TODO: this graph-level rescaling should only be applied when the corresponding backend does not support
-        //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
-        //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
-        //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
-        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
+    // emit the host expert chain, then the shared expert, so the shared expert
+    // sits before the VRAM cache chain and can be launched with it while the
+    // host experts run
+    ggml_tensor * shexp = nullptr;
+    if (build_shexp) {
+        ggml_build_forward_expand(gf, experts);
 
-        llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
+        shexp = build_shexp(cur_in);
+        ggml_build_forward_expand(gf, shexp);
+    }
 
-        if (use_amax) {
-            amax_src1 = build_amax_src1_f16(cur);
-            cur = amax_src1.res;
+    if (mc) {
+        // device-side chain over the cached experts, mirroring the host
+        // activation exactly - including a swiglu clamp, which the host applies
+        // for gate/up (separate) layouts only; the fused gate_up host path is a
+        // plain swiglu_split, so the fused cache chain must match that.
+        const bool  mc_clamp_active = gate_exps != nullptr && il >= 0 && hparams.swiglu_clamp_exp[il] > 1e-6f;
+        const float mc_clamp_val    = mc_clamp_active ? hparams.swiglu_clamp_exp[il] : 0.0f;
+        const auto mc_swiglu = [&](ggml_tensor * mc_g, ggml_tensor * mc_u) -> ggml_tensor * {
+            if (!mc_clamp_active) {
+                return ggml_swiglu_split(ctx0, mc_g, mc_u);
+            }
+            const bool fused_op = arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT ||
+                                  (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH;
+            if (fused_op) {
+                return ggml_swiglu_clamp(ctx0, mc_g, mc_u, mc_clamp_val);
+            }
+            ggml_tensor * mc_u_c = ggml_clamp(ctx0, mc_u, -mc_clamp_val, mc_clamp_val);
+            ggml_tensor * mc_g_a = ggml_clamp(ctx0, ggml_silu(ctx0, mc_g), -INFINITY, mc_clamp_val);
+            return ggml_mul(ctx0, mc_g_a, mc_u_c);
+        };
+
+        ggml_tensor * mc_slot_ids = ggml_get_rows(ctx0, mc->dev_table, selected_experts); // [1, n_expert_used, n_tokens]
+        mc_slot_ids = ggml_reshape_2d(ctx0, mc_slot_ids, selected_experts->ne[0], selected_experts->ne[1]);
+
+        // a routed expert that is not resident maps to slot 0. The per-expert
+        // mask is 1 for a resident and 0 otherwise; multiplying the activation
+        // by it zeroes the non-resident rows, so their contribution to the sum
+        // below is exactly zero and the cache needs no zero-weight sentinel row
+        ggml_tensor * mc_mask = ggml_get_rows(ctx0, mc->dev_mask, selected_experts); // [1, n_expert_used, n_tokens]
+        cb(mc_mask, "ffn_moe_cache_mask", il);
+
+        ggml_tensor * mc_act = nullptr;
+        if (mc->fused) {
+            // one fused gate+up mul_mat_id, then split into gate and up views
+            // a hadamard-folded expert must see the same transformed input as the host chain
+            ggml_tensor * mc_gu = ggml_mul_mat_id(ctx0, mc->c_gate, build_hadamard_input(gate_up_exps, mc_inp), mc_slot_ids); // [n_ff*2, n_expert_used, n_tokens]
+            cb(mc_gu, "ffn_moe_cache_gate_up", il);
+
+            const int64_t mc_n_ff = mc_gu->ne[0] / 2;
+            ggml_tensor * mc_gate = ggml_view_3d(ctx0, mc_gu, mc_n_ff, mc_gu->ne[1], mc_gu->ne[2], mc_gu->nb[1], mc_gu->nb[2], 0);
+            ggml_tensor * mc_up   = ggml_view_3d(ctx0, mc_gu, mc_n_ff, mc_gu->ne[1], mc_gu->ne[2], mc_gu->nb[1], mc_gu->nb[2], mc_n_ff * mc_gu->nb[0]);
+            mc_act = mc_swiglu(mc_gate, mc_up);
+        } else {
+            // the gate and up weights of a folded expert may use different rotations
+            ggml_tensor * mc_gate = ggml_mul_mat_id(ctx0, mc->c_gate, build_hadamard_input(gate_exps, mc_inp), mc_slot_ids); // [n_ff, n_expert_used, n_tokens]
+            ggml_tensor * mc_up   = ggml_mul_mat_id(ctx0, mc->c_up,   build_hadamard_input(up_exps,   mc_inp), mc_slot_ids);
+            cb(mc_gate, "ffn_moe_cache_gate", il);
+            cb(mc_up,   "ffn_moe_cache_up",   il);
+            mc_act = mc_swiglu(mc_gate, mc_up);
         }
+        cb(mc_act, "ffn_moe_cache_swiglu", il);
 
-        ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
-        cb(experts, "ffn_moe_down", il);
+        // mask after the GLU, not on the gate/up inputs, so the CUDA
+        // MMID+MMID+GLU fusion subgraph is left intact
+        mc_act = ggml_mul(ctx0, mc_act, mc_mask);
+        cb(mc_act, "ffn_moe_cache_masked", il);
 
-        if (amax_src1.scale_s) {
-            experts = ggml_mul(ctx0, experts, amax_src1.scale_s);
+        ggml_tensor * mc_down = ggml_mul_mat_id(ctx0, mc->c_down, mc_act, mc_slot_ids); // [n_embd, n_expert_used, n_tokens]
+        cb(mc_down, "ffn_moe_cache_down", il);
+
+        // merge: each routed expert is computed on exactly one side, so the sum
+        // is the exact host-only result (up to fp rounding on the cached side)
+        experts = ggml_add(ctx0, experts, mc_down);
+        cb(experts, "ffn_moe_cache_merged", il);
+    }
+
+    if (split_host) {
+        // Build one L2 sub-pass over the shared slot remap, selected by a per-slot
+        // mask. The hit mask runs on the hot CPU backend so its compute overlaps
+        // the disk read; the miss mask runs on the split backend and is the only
+        // part that waits for the read. The disk batch and the read issue are
+        // untouched; only the post-read compute shrinks by the hit share
+        const auto build_l2_sub = [&](ggml_tensor * skip, const char * prefix,
+                                      ggml_backend_t backend) -> ggml_tensor * {
+            ggml_tensor * p_up   = build_lora_mm_id(lc->up,   mc_inp, selected_experts_l2);
+            ggml_tensor * p_gate = build_lora_mm_id(lc->gate, mc_inp, selected_experts_l2);
+            cb(p_up,   (std::string(prefix) + "up").c_str(),   il);
+            cb(p_gate, (std::string(prefix) + "gate").c_str(), il);
+            p_up->src[3]         = skip;
+            p_gate->src[3]       = skip;
+            p_up->op_params[0]   = 0;
+            p_gate->op_params[0] = 0;
+
+            const float    c_limit    = il >= 0 ? hparams.swiglu_clamp_exp[il] : 0.0f;
+            const bool     c_clamp    = c_limit > 1e-6f;
+            const bool     c_fused_op = arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 ||
+                                        arch == LLM_ARCH_GLM5_NEXT ||
+                                        (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) ||
+                                        arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH;
+            ggml_tensor *  p_act      = nullptr;
+            if (!c_clamp) {
+                p_act = ggml_swiglu_split(ctx0, p_gate, p_up);
+                cb(p_act, (std::string(prefix) + "act").c_str(), il);
+            } else if (c_fused_op) {
+                p_act = ggml_swiglu_clamp(ctx0, p_gate, p_up, c_limit);
+                cb(p_act, (std::string(prefix) + "act").c_str(), il);
+            } else {
+                ggml_tensor * p_up_c = ggml_clamp(ctx0, p_up, -c_limit, c_limit);
+                cb(p_up_c, (std::string(prefix) + "up_clamped").c_str(), il);
+                ggml_tensor * p_g_silu = ggml_silu(ctx0, p_gate);
+                cb(p_g_silu, (std::string(prefix) + "silu").c_str(), il);
+                ggml_tensor * p_g_a = ggml_clamp(ctx0, p_g_silu, -INFINITY, c_limit);
+                cb(p_g_a, (std::string(prefix) + "silu_clamped").c_str(), il);
+                p_act = ggml_mul(ctx0, p_g_a, p_up_c);
+                cb(p_act, (std::string(prefix) + "act").c_str(), il);
+            }
+            ggml_tensor * p_down = build_lora_mm_id(lc->down, p_act, selected_experts_l2);
+            cb(p_down, (std::string(prefix) + "down").c_str(), il);
+            p_down->src[3]       = skip;
+            p_down->op_params[0] = 0;
+            p_down->op_params[2] = 1;
+
+            ggml_backend_sched_set_tensor_backend(sched, p_up,   backend);
+            ggml_backend_sched_set_tensor_backend(sched, p_gate, backend);
+            ggml_backend_sched_set_tensor_backend(sched, p_act,  backend);
+            ggml_backend_sched_set_tensor_backend(sched, p_down, backend);
+            return p_down;
+        };
+
+        // L2 hits on the hot backend: this compute overlaps the disk read
+        ggml_tensor * h_down = build_l2_sub(lc->skip_hit, "ffn_moe_l2hit_", backend_cpu);
+        experts = ggml_add(ctx0, experts, h_down);
+        cb(experts, "ffn_moe_l2hit_add", il);
+        ggml_backend_sched_set_tensor_backend(sched, experts, backend_cpu);
+
+        // L2 misses on the split backend, after the VRAM cache chain so the hot
+        // CPU split stays next to the GPU split (the early launch overlap). The
+        // "ffn_moe_cold_" prefix is what the node-prepare hook matches to wait
+        // for the disk batch and to recognize where the cold split ends
+        ggml_tensor * c_down = build_l2_sub(lc->skip_miss, "ffn_moe_cold_", backend_cpu_split);
+        experts = ggml_add(ctx0, experts, c_down);
+        cb(experts, "ffn_moe_cold_add", il);
+        ggml_backend_sched_set_tensor_backend(sched, experts, backend_cpu_split);
+
+        // the L2 remap is tiny and feeds both passes; keep it off the hot chain
+        // so it does not force an extra split of its own
+        ggml_backend_sched_set_tensor_backend(sched, selected_experts_l2, backend_cpu);
+        if (selected_experts_l2->src[0] != nullptr) {
+            ggml_backend_sched_set_tensor_backend(sched, selected_experts_l2->src[0], backend_cpu);
         }
-
-        return experts;
-    };
-
-    ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
-        moe_cache->build_experts(*this, cache, cur, selected_experts,
-                [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
-                    return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
@@ -2789,11 +3106,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         GGML_ASSERT(post_exp_norm->ne[1] == n_expert);
         ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
         ids = ggml_reshape_1d(ctx0, ids, n_expert_used * n_tokens);
-        ggml_tensor * norm_w = ggml_get_rows(ctx0, post_exp_norm, ids); // [n_embd, n_expert_used * n_tokens]
-        norm_w = ggml_reshape_3d(ctx0, norm_w, experts->ne[0], n_expert_used, n_tokens);
+        ggml_tensor * norm_w_sel = ggml_get_rows(ctx0, post_exp_norm, ids); // [n_embd, n_expert_used * n_tokens]
+        norm_w_sel = ggml_reshape_3d(ctx0, norm_w_sel, experts->ne[0], n_expert_used, n_tokens);
         experts = ggml_rms_norm(ctx0, experts, post_exp_norm_eps);
-        experts = ggml_mul(ctx0, experts, norm_w);
+        experts = ggml_mul(ctx0, experts, norm_w_sel);
         cb(experts, "ffn_moe_post_exp_norm", il);
+    }
+
+    // disk-stage drop measurement: the per-position squared output norm, reduced
+    // on the node's own backend so a device-served expert (VRAM cache) costs a
+    // few bytes of readback instead of its whole output crossing PCIe. Output
+    // flag keeps the small tensor alive until the caller reads it back. Decode
+    // only: the measurement never runs on a multi-token graph, so do not pay the
+    // extra nodes there
+    if (dc != nullptr && dc->force_weights_host && n_tokens == 1) {
+        ggml_tensor * experts_norm = ggml_sum_rows(ctx0, ggml_sqr(ctx0, experts));
+        cb(experts_norm, "ffn_moe_out_norm", il);
+        ggml_set_output(experts_norm);
+        ggml_build_forward_expand(gf, experts_norm);
     }
 
     if (!weight_before_ffn) {
@@ -2834,9 +3164,90 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     cb(moe_out, "ffn_moe_out", il);
 
+    if (shexp) {
+        moe_out = ggml_add(ctx0, moe_out, shexp);
+    }
+
+    // disk-stage real-damage measurement: the squared norm of the whole branch,
+    // routed experts plus the shared expert, so the drop perturb can be reported
+    // against the output the layer actually produces. Same decode-only gate as
+    // ffn_moe_out_norm, and read back the same way
+    if (dc != nullptr && dc->force_weights_host && n_tokens == 1) {
+        ggml_tensor * branch_norm = ggml_sum_rows(ctx0, ggml_sqr(ctx0, moe_out));
+        cb(branch_norm, "ffn_branch_out_norm", il);
+        ggml_set_output(branch_norm);
+        ggml_build_forward_expand(gf, branch_norm);
+    }
+
     return moe_out;
 }
 
+||||||| C:/Users/feal8/AppData/Local/Temp/tmp.UbJoFFrlNA/base
+    return moe_out;
+}
+
+ggml_tensor * llm_graph_context::build_moe_cache_slots(
+         ggml_tensor * selected_experts,
+         ggml_tensor * up_exps,
+         ggml_tensor * gate_exps,
+         ggml_tensor * down_exps,
+         ggml_tensor * gate_up_exps,
+                 int   il) const {
+    if (moe_cache == nullptr) {
+        return nullptr;
+    }
+
+    ggml_tensor * slot_map = moe_cache->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0]);
+    if (slot_map == nullptr) {
+        return nullptr;
+    }
+    for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+        if (w != nullptr && moe_cache->get_experts(w) == nullptr) {
+            return nullptr;
+        }
+    }
+
+    ggml_tensor * ids = selected_experts;
+    if (!ggml_is_contiguous(ids)) {
+        ids = ggml_cont(ctx0, ids);
+    }
+    ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+
+    // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
+    // the callback reads the selected experts, uploads the missing ones and updates the slot map
+    ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
+    if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
+        return nullptr;
+    }
+    ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+    cb(slots, "ffn_moe_slots", il);
+
+    // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
+    ggml_build_forward_expand(gf, slots);
+
+    return ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]); // [n_expert_used, n_tokens]
+}
+
+=======
+    if (shexp) {
+        moe_out = ggml_add(ctx0, moe_out, shexp);
+    }
+
+    // disk-stage real-damage measurement: the squared norm of the whole branch,
+    // routed experts plus the shared expert, so the drop perturb can be reported
+    // against the output the layer actually produces. Same decode-only gate as
+    // ffn_moe_out_norm, and read back the same way
+    if (dc != nullptr && dc->force_weights_host && n_tokens == 1) {
+        ggml_tensor * branch_norm = ggml_sum_rows(ctx0, ggml_sqr(ctx0, moe_out));
+        cb(branch_norm, "ffn_branch_out_norm", il);
+        ggml_set_output(branch_norm);
+        ggml_build_forward_expand(gf, branch_norm);
+    }
+
+    return moe_out;
+}
+
+>>>>>>> C:/Users/feal8/AppData/Local/Temp/tmp.UbJoFFrlNA/fork
 // input embeddings with optional lora
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
