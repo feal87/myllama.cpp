@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <vector>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -196,6 +197,14 @@ struct server_task {
     bool                    cli = false;
     std::string             cli_prompt;
     std::vector<raw_buffer> cli_files;
+
+    // --mmproj-hot-swap: multimodal inputs are tokenized later, on the decode
+    // thread, so the MoE expert cache pool can be released before the mmproj is
+    // loaded. Holds the raw prompt, its files and the parsed message delimiters
+    bool                        mtmd_deferred = false;
+    std::string                 mtmd_prompt;
+    std::vector<raw_buffer>     mtmd_files;
+    common_chat_msg_delimiters  mtmd_delims;
 
     server_task_type type;
 

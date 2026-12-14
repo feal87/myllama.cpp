@@ -10,6 +10,7 @@
 #include "../src/llama-ext.h"
 
 #include <algorithm>
+
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -188,6 +189,8 @@ static void usage(char ** argv) {
     LOG("  -s, --seed <seed>        Set the random seed for tensor initialization and token generation\n");
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
+    LOG("  --lazy-kv                Run the lazy KV cache tests\n");
+    LOG("  --device <name>          Run the lazy KV tests on the given backend device\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
@@ -1051,7 +1054,7 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER, bool encode = false,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, const size_t moe_cache_size = 0) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
     llama_model_ptr model = get_model(gguf_ctx, file, seed, stdev, devs, split_mode, tensor_buft_overrides);
 
     llama_context_params ctx_params = llama_context_default_params();
@@ -1060,11 +1063,6 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     ctx_params.n_threads_batch = 4;
     if (!encode) {
         ctx_params.n_ubatch = 64;
-    }
-    if (moe_cache_size > 0) {
-        // the MoE cache is only used for small ubatches
-        ctx_params.moe_cache_size = moe_cache_size;
-        ctx_params.n_ubatch = 2;
     }
 
     llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
@@ -1500,10 +1498,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         std::string                     label;
         llama_split_mode                split_mode;
         const llama_model_tensor_buft_override * experts; // where to keep the experts instead of the devices, see host_experts_test
-        size_t                          moe_cache_size;
 
-        device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr, size_t moe_cache_size = 0)
-            : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), experts(experts), moe_cache_size(moe_cache_size) {}
+        device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, const llama_model_tensor_buft_override * experts = nullptr)
+            : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), experts(experts) {}
     };
 
     const llama_model_tensor_buft_override host_experts_overrides[] = {
@@ -1544,27 +1541,6 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         if (!devices_meta.empty()) {
             dev_configs.emplace_back(devices_meta, "Host experts", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides);
             max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
-        }
-
-        // the ops that use the host experts run on a GPU and read the experts from a cache
-        // the cache has only a few slots (4 for 288 KiB experts), so the experts are evicted and uploaded again
-        if (!devices_meta.empty()) {
-            const enum ggml_backend_dev_type type = ggml_backend_dev_type(devices_meta[0]);
-            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024);
-                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
-                // room for all the experts that are used, so after the first tokens every lookup is a hit
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, no eviction", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 4096*1024);
-                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
-                // the cache reads the experts with ggml_backend_tensor_get
-                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, non-host", LLAMA_SPLIT_MODE_LAYER, non_host_experts_overrides, 1536*1024);
-                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
-                // each GPU caches the layers assigned to it, the budget is split between the GPUs
-                if (devices_meta.size() > 1) {
-                    dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024*devices_meta.size());
-                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
-                }
-            }
         }
     }
 
@@ -1647,7 +1623,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1726,7 +1702,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";
@@ -2188,6 +2164,374 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+static void test_kv_rotation(ggml_backend_dev_t dev) {
+    ggml_backend_ptr backend(dev ? ggml_backend_dev_init(dev, nullptr) : ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    GGML_ASSERT(backend);
+    for (uint32_t nrot : {64u, 128u}) {
+        ggml_context_ptr ctx(ggml_init({ 8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
+        auto * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, nrot, nrot);
+        auto * src = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, nrot, 257);
+        auto * dst = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, nrot, 257);
+        auto * ref = llama_mul_mat_hadamard(ctx.get(), src, rot);
+        auto * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, ref);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        GGML_ASSERT(buf);
+
+        std::vector<float> matrix(nrot*nrot);
+        const float scale = 1.0f/std::sqrt(float(nrot));
+        for (uint32_t i = 0; i < nrot; ++i) {
+            for (uint32_t j = 0; j < nrot; ++j) {
+                uint32_t bits = i & j;
+                float sign = scale;
+                while (bits) {
+                    sign = -sign;
+                    bits &= bits - 1;
+                }
+                matrix[i*nrot + j] = sign;
+            }
+        }
+        std::vector<float> input(ggml_nelements(src));
+        std::vector<ggml_fp16_t> input_f16(input.size());
+        for (size_t i = 0; i < input.size(); ++i) {
+            input_f16[i] = ggml_fp32_to_fp16(std::sin(float(i)));
+            input[i] = ggml_fp16_to_fp32(input_f16[i]);
+        }
+        ggml_backend_tensor_set(rot, matrix.data(), 0, ggml_nbytes(rot));
+        ggml_backend_tensor_set(src, input.data(), 0, ggml_nbytes(src));
+        GGML_ASSERT(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS);
+
+        llama_io_tensor_converter converter;
+        converter.set_tensor(dst, input_f16.data(), 0, input_f16.size()*sizeof(ggml_fp16_t), { GGML_TYPE_F16, nrot });
+        std::vector<float> expected(input.size()), actual(input.size());
+        ggml_backend_tensor_get(ref, expected.data(), 0, ggml_nbytes(ref));
+        ggml_backend_tensor_get(dst, actual.data(), 0, ggml_nbytes(dst));
+        GGML_ASSERT(nmse(expected, actual) < 1e-10);
+    }
+}
+
+static void test_lazy_kv(llm_arch arch, size_t seed, float stdev, ggml_backend_dev_t dev, ggml_type type) {
+    // phase 1 uses a larger overlay type; convert in flight once the overlay fills
+    GGML_ASSERT(type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0);
+    const ggml_type type_overlay = type == GGML_TYPE_Q8_0 ? GGML_TYPE_F16 : GGML_TYPE_Q8_0;
+    auto gguf = get_gguf_ctx(arch, moe_mandatory(arch));
+    if (arch == LLM_ARCH_GEMMA4) {
+        const bool pattern[] = {true, true, false, true, false};
+        gguf_set_arr_data(gguf.get(), "gemma4.attention.sliding_window_pattern", GGUF_TYPE_BOOL, pattern, 5);
+        gguf_set_val_u32(gguf.get(), "gemma4.attention.shared_kv_layers", 2);
+        gguf_set_val_u32(gguf.get(), "gemma4.attention.sliding_window", 1024);
+    }
+
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = {dev, nullptr};
+    mp.devices = dev ? devices : nullptr;
+    mp.n_gpu_layers = dev ? 999 : 0;
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+
+    std::vector<ggml_type> attention_types;
+    auto make_context = [&](uint32_t n_ctx = 512, bool swa_full = true, uint32_t n_seq_max = 2, ggml_type kv_type = GGML_TYPE_Q8_0) {
+        auto p = llama_context_default_params();
+        p.n_ctx = n_ctx;
+        p.n_batch = 512;
+        p.n_ubatch = 128;
+        p.n_seq_max = n_seq_max;
+        p.kv_unified = true;
+        p.swa_full = swa_full;
+        p.n_threads = p.n_threads_batch = 2;
+        p.type_k = p.type_v = kv_type;
+        p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        p.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+            if (ask && t->op == GGML_OP_FLASH_ATTN_EXT) {
+                static_cast<std::vector<ggml_type> *>(data)->push_back(t->src[1]->type);
+            }
+            return false;
+        };
+        p.cb_eval_user_data = &attention_types;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), p));
+        GGML_ASSERT(ctx);
+        return ctx;
+    };
+    auto decode = [&](llama_context * ctx, int start, int count, llama_seq_id seq = 0) {
+        attention_types.clear();
+        auto b = llama_batch_init(count, 0, 1);
+        for (int i = 0; i < count; ++i) {
+            common_batch_add(b, 1 + (start + i)%100, start + i, {seq}, i == count - 1);
+        }
+        const int rc = llama_decode(ctx, b);
+        llama_batch_free(b);
+        GGML_ASSERT(rc == 0);
+        llama_synchronize(ctx);
+        GGML_ASSERT(!attention_types.empty());
+    };
+    auto save = [](llama_context * ctx, llama_state_seq_flags flags = 0) {
+        std::vector<uint8_t> data(llama_state_seq_get_size_ext(ctx, 0, flags));
+        GGML_ASSERT(llama_state_seq_get_data_ext(ctx, data.data(), data.size(), 0, flags) == data.size());
+        return data;
+    };
+    auto restore = [](llama_context * ctx, const std::vector<uint8_t> & data, llama_state_seq_flags flags = 0) {
+        GGML_ASSERT(llama_state_seq_set_data_ext(ctx, data.data(), data.size(), 0, flags) == data.size());
+    };
+    auto check_type = [&](ggml_type type) {
+        for (auto actual : attention_types) {
+            GGML_ASSERT(actual == type);
+        }
+    };
+
+    // The overlay phase must match an ordinary cache of the overlay type, including a pending context shift.
+    common_set_env("LLAMA_KV_CACHE_LAZY_QUANT", "0");
+    auto plain = make_context(512, true, 2, type_overlay);
+    common_set_env("LLAMA_KV_CACHE_LAZY_QUANT", "1");
+    auto lazy = make_context(512, true, 2, type);
+    decode(plain.get(), 0, 16);
+    decode(lazy.get(), 0, 16);
+    GGML_ASSERT(save(plain.get()) == save(lazy.get()));
+    if (llama_memory_can_shift(plain->get_memory())) {
+        for (auto * c : { plain.get(), lazy.get() }) {
+            GGML_ASSERT(llama_memory_seq_rm(c->get_memory(), 0, 0, 4));
+            llama_memory_seq_add(c->get_memory(), 0, 4, -1, -4);
+            decode(c, 12, 1);
+        }
+        GGML_ASSERT(lazy->get_memory()->get_has_lazy_quant());
+        GGML_ASSERT(save(plain.get()) == save(lazy.get()));
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        std::vector<float> logits_plain(llama_get_logits(plain.get()), llama_get_logits(plain.get()) + n_vocab);
+        std::vector<float> logits_lazy(llama_get_logits(lazy.get()), llama_get_logits(lazy.get()) + n_vocab);
+        GGML_ASSERT(nmse(logits_plain, logits_lazy) < 1e-10);
+    }
+    restore(plain.get(), save(lazy.get()));
+    restore(lazy.get(), save(plain.get()));
+    GGML_ASSERT(save(plain.get()) == save(lazy.get()));
+
+    // Pre-transition snapshots must restore into the expanded cache on both IO paths.
+    auto ctx = make_context(512, true, 2, type);
+    GGML_ASSERT(ctx->get_memory()->get_has_lazy_quant());
+    decode(ctx.get(), 0, 8);
+    decode(ctx.get(), 0, 8, 1);
+    decode(ctx.get(), 8, 8);
+    check_type(type_overlay);
+    const auto overlay_host = save(ctx.get());
+    const auto overlay_device = save(ctx.get(), LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+    std::vector<uint8_t> overlay_full(llama_state_get_size(ctx.get()));
+    GGML_ASSERT(llama_state_get_data(ctx.get(), overlay_full.data(), overlay_full.size()) == overlay_full.size());
+    decode(ctx.get(), 16, 241);
+    GGML_ASSERT(!ctx->get_memory()->get_has_lazy_quant());
+    check_type(type);
+    GGML_ASSERT(llama_memory_seq_rm(ctx->get_memory(), 0, 16, -1));
+    const auto final_host = save(ctx.get());
+    for (bool device : {false, true}) {
+        restore(ctx.get(), device ? overlay_device : overlay_host, device ? LLAMA_STATE_SEQ_FLAGS_ON_DEVICE : 0);
+        GGML_ASSERT(save(ctx.get()) == final_host);
+    }
+    GGML_ASSERT(llama_state_set_data(ctx.get(), overlay_full.data(), overlay_full.size()) == overlay_full.size());
+    GGML_ASSERT(save(ctx.get()) == final_host);
+
+    // Restore conversion depends on the formats, not on a prior lazy transition.
+    common_set_env("LLAMA_KV_CACHE_LAZY_QUANT", "0");
+    auto fixed = make_context(512, true, 2, type);
+    common_set_env("LLAMA_KV_CACHE_LAZY_QUANT", "1");
+    GGML_ASSERT(!fixed->get_memory()->get_has_lazy_quant());
+    restore(fixed.get(), overlay_host);
+    GGML_ASSERT(save(fixed.get()) == final_host);
+
+    // Disk restore uses the same conversion as host and device snapshots.
+    const std::string state_file = "test-lazy-kv-" + std::string(llm_arch_name(arch)) + ".bin";
+    restore(lazy.get(), overlay_host);
+    GGML_ASSERT(llama_state_seq_save_file(lazy.get(), state_file.c_str(), 0, nullptr, 0) > 0);
+    size_t n_tokens = 0;
+    GGML_ASSERT(llama_state_seq_load_file(ctx.get(), state_file.c_str(), 0, nullptr, 0, &n_tokens) > 0);
+    GGML_ASSERT(save(ctx.get()) == final_host);
+    GGML_ASSERT(std::remove(state_file.c_str()) == 0);
+
+    // A matching type with a different rotation must be rejected.
+    common_set_env("LLAMA_ATTN_ROT_DISABLE", "1");
+    auto unrotated = make_context(512, true, 2, type);
+    common_set_env("LLAMA_ATTN_ROT_DISABLE", "0");
+    GGML_ASSERT(llama_state_seq_set_data(unrotated.get(), final_host.data(), final_host.size(), 0) == 0);
+
+    // The snapshot fits the final cache, but not the free space of the overlay cache.
+    ctx = make_context(512, true, 2, type);
+    decode(ctx.get(), 0, 250, 1);
+    restore(ctx.get(), final_host);
+    GGML_ASSERT(llama_memory_seq_pos_max(ctx->get_memory(), 1) == 249);
+    GGML_ASSERT(save(ctx.get()) == final_host);
+
+    // A truncated restore must invalidate the graph even when the read throws.
+    ctx = make_context(512, true, 2, type);
+    decode(ctx.get(), 0, 1);
+    GGML_ASSERT(llama_state_seq_set_data(ctx.get(), final_host.data(), final_host.size() - 1, 0) == 0);
+    GGML_ASSERT(!ctx->get_memory()->get_has_lazy_quant());
+    decode(ctx.get(), 0, 1);
+    check_type(type);
+
+    if (arch == LLM_ARCH_GEMMA4) {
+        // SWA fills first; full attention must remain in the overlay type until it also fills.
+        ctx = make_context(4096, false, 1, type);
+        auto * mem = dynamic_cast<llama_kv_cache_iswa *>(ctx->get_memory());
+        GGML_ASSERT(mem && mem->get_base()->get_size() > mem->get_swa()->get_size());
+        decode(ctx.get(), 0, 512);
+        GGML_ASSERT(mem->get_swa()->get_has_lazy_quant());
+        decode(ctx.get(), 512, 1);
+        GGML_ASSERT(!mem->get_swa()->get_has_lazy_quant());
+        GGML_ASSERT(mem->get_base()->get_has_lazy_quant());
+        GGML_ASSERT(llama_memory_seq_rm(ctx->get_memory(), 0, 1, -1));
+        const auto partial = save(ctx.get(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+        // A partial restore changes SWA layout while the aggregate lazy flag stays true.
+        ctx = make_context(4096, false, 1, type);
+        decode(ctx.get(), 0, 1);
+        restore(ctx.get(), partial, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        decode(ctx.get(), 1, 1);
+        GGML_ASSERT(attention_types.size() == 5);
+        for (size_t il = 0; il < attention_types.size(); ++il) {
+            GGML_ASSERT(attention_types[il] == (il == 2 || il == 4 ? type_overlay : type));
+        }
+    }
+    LOG_INF("%s: %s passed\n", __func__, llm_arch_name(arch));
+}
+
+// the lazy ladder can have more than one rung, and K and V can differ per rung
+static void test_lazy_kv_ladder(size_t seed, float stdev, ggml_backend_dev_t dev, const char * env,
+        ggml_type type_k, ggml_type type_v,
+        const std::vector<ggml_type> & expect_k, const std::vector<ggml_type> & expect_v) {
+    GGML_ASSERT(expect_k.size() == expect_v.size());
+
+    common_set_env("LLAMA_KV_CACHE_LAZY_QUANT", env);
+
+    auto gguf = get_gguf_ctx(LLM_ARCH_LLAMA, false);
+    auto mp = llama_model_default_params();
+    ggml_backend_dev_t devices[] = {dev, nullptr};
+    mp.devices = dev ? devices : nullptr;
+    mp.n_gpu_layers = dev ? 999 : 0;
+    tensor_data_params tensor_params = { seed, stdev };
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &tensor_params, mp));
+    GGML_ASSERT(model);
+
+    std::vector<std::pair<ggml_type, ggml_type>> attention_types;
+    auto p = llama_context_default_params();
+    p.n_ctx = 4096;
+    p.n_batch = 512;
+    p.n_ubatch = 128;
+    p.n_seq_max = 1;
+    p.kv_unified = true;
+    p.n_threads = p.n_threads_batch = 2;
+    p.type_k = type_k;
+    p.type_v = type_v;
+    p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    p.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+        if (ask && t->op == GGML_OP_FLASH_ATTN_EXT) {
+            static_cast<std::vector<std::pair<ggml_type, ggml_type>> *>(data)->emplace_back(t->src[1]->type, t->src[2]->type);
+        }
+        return false;
+    };
+    p.cb_eval_user_data = &attention_types;
+
+    llama_context_ptr ctx(llama_init_from_model(model.get(), p));
+    GGML_ASSERT(ctx);
+
+    auto decode = [&](int start, int count) {
+        for (int done = 0; done < count; ) {
+            const int chunk = std::min<int>(512, count - done);
+
+            attention_types.clear();
+
+            auto b = llama_batch_init(chunk, 0, 1);
+            for (int i = 0; i < chunk; ++i) {
+                common_batch_add(b, 1 + (start + done + i)%100, start + done + i, {0}, i == chunk - 1);
+            }
+            GGML_ASSERT(llama_decode(ctx.get(), b) == 0);
+            llama_batch_free(b);
+
+            llama_synchronize(ctx.get());
+            GGML_ASSERT(!attention_types.empty());
+
+            done += chunk;
+        }
+    };
+    auto check_type = [&](ggml_type k, ggml_type v) {
+        for (const auto & actual : attention_types) {
+            GGML_ASSERT(actual.first  == k);
+            GGML_ASSERT(actual.second == v);
+        }
+    };
+    auto save = [](llama_context * c) {
+        std::vector<uint8_t> data(llama_state_seq_get_size_ext(c, 0, 0));
+        GGML_ASSERT(llama_state_seq_get_data_ext(c, data.data(), data.size(), 0, 0) == data.size());
+        return data;
+    };
+    auto restore = [](llama_context * c, const std::vector<uint8_t> & data) {
+        GGML_ASSERT(llama_state_seq_set_data_ext(c, data.data(), data.size(), 0, 0) == data.size());
+    };
+
+    // each rung holds as many cells as its fixed pool allows, so the test drives the
+    // ladder by capacity instead of assuming a fixed cell count per rung
+    GGML_ASSERT(ctx->get_memory()->get_has_lazy_quant());
+
+    auto kv_size = [&]() -> uint32_t {
+        auto * mem = dynamic_cast<llama_kv_cache *>(ctx->get_memory());
+        GGML_ASSERT(mem);
+        return mem->get_size();
+    };
+
+    std::vector<std::vector<uint8_t>> states;
+
+    int pos = 0;
+    for (size_t r = 0; r < expect_k.size(); ++r) {
+        if (r == 0) {
+            decode(pos, 16);
+            pos += 16;
+        } else {
+            // fill the current rung and add one cell to force the advance to rung r
+            const int need = (int) kv_size() - pos + 1;
+            GGML_ASSERT(need > 0);
+            decode(pos, need);
+            pos += need;
+        }
+
+        check_type(expect_k[r], expect_v[r]);
+        GGML_ASSERT(ctx->get_memory()->get_has_lazy_quant() == (r + 1 < expect_k.size()));
+        states.push_back(save(ctx.get()));
+    }
+
+    const auto & s_first = states.front();
+    const auto & s_last  = states.back();
+
+    // a snapshot from any rung restores into a fresh ladder
+    for (const auto & s : states) {
+        llama_context_ptr fresh(llama_init_from_model(model.get(), p));
+        GGML_ASSERT(fresh);
+
+        restore(fresh.get(), s);
+        GGML_ASSERT(save(fresh.get()) == s);
+    }
+
+    // a more precise snapshot converts down into a cache already at the last rung
+    {
+        llama_context_ptr fresh(llama_init_from_model(model.get(), p));
+        GGML_ASSERT(fresh);
+
+        restore(fresh.get(), s_last);
+        GGML_ASSERT(!fresh->get_memory()->get_has_lazy_quant());
+        restore(fresh.get(), s_first);
+    }
+
+    // a small snapshot at the last stage must still advance on restore: capacity
+    // alone would leave the cache on an earlier stage (K then V may both move)
+    GGML_ASSERT(llama_memory_seq_rm(ctx->get_memory(), 0, 10, -1));
+    const auto s_last_small = save(ctx.get());
+    {
+        llama_context_ptr fresh(llama_init_from_model(model.get(), p));
+        GGML_ASSERT(fresh);
+
+        restore(fresh.get(), s_last_small);
+        GGML_ASSERT(save(fresh.get()) == s_last_small);
+    }
+
+    LOG_INF("%s: %s passed\n", __func__, env);
+}
+
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2200,12 +2544,26 @@ int main(int argc, char ** argv) {
     size_t seed = rd();
     float stdev = 0.1f;
     std::string out;
+    bool lazy_kv = false;
+    std::string device;
     const char * target_backend = nullptr;
     bool kv_shift = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--lazy-kv") == 0) {
+            lazy_kv = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--device") == 0) {
+            if (++i == argc) {
+                usage(argv);
+                return 1;
+            }
+            device = argv[i];
+            continue;
+        }
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             usage(argv);
             return 0;
@@ -2296,6 +2654,40 @@ int main(int argc, char ** argv) {
     init_normal_pool(seed, stdev);
 
     try {
+        if (lazy_kv) {
+            common_set_env("LLAMA_KV_CACHE_LAZY_QUANT", "1");
+            ggml_backend_load_all();
+            auto * dev = device.empty() ? nullptr : ggml_backend_dev_by_name(device.c_str());
+            if (!device.empty() && !dev) {
+                throw std::runtime_error("unknown device: " + device);
+            }
+            test_kv_rotation(dev);
+            for (auto test_arch : {LLM_ARCH_LLAMA, LLM_ARCH_GEMMA4}) {
+                if (arch_matches(arch_filter, test_arch)) {
+                    test_lazy_kv(test_arch, seed, stdev, dev, GGML_TYPE_Q8_0);
+                    test_lazy_kv(test_arch, seed, stdev, dev, GGML_TYPE_Q4_0);
+                    if (test_arch == LLM_ARCH_LLAMA) {
+                        // one ladder for both roles
+                        test_lazy_kv_ladder(seed, stdev, dev, "f16,q8_0,q4_0", GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
+                                { GGML_TYPE_F16,  GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 },
+                                { GGML_TYPE_F16,  GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 });
+                        // K stays high precision longer, V drops first
+                        test_lazy_kv_ladder(seed, stdev, dev, "k=f16,q8_0,q4_0;v=q8_0,q4_0", GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
+                                { GGML_TYPE_F16,  GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 },
+                                { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0 });
+                        // explicit stages, K repeats while only V drops
+                        test_lazy_kv_ladder(seed, stdev, dev, "f16/f16,q8_0/q8_0,q8_0/q4_0", GGML_TYPE_Q8_0, GGML_TYPE_Q4_0,
+                                { GGML_TYPE_F16,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 },
+                                { GGML_TYPE_F16,  GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 });
+                        // a high precision asymmetric rung in the middle, then the symmetric target
+                        test_lazy_kv_ladder(seed, stdev, dev, "f16/f16,q8_0/q8_0,q8_0/q4_0,q4_0/q4_0", GGML_TYPE_Q4_0, GGML_TYPE_Q4_0,
+                                { GGML_TYPE_F16,  GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 },
+                                { GGML_TYPE_F16,  GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0 });
+                    }
+                }
+            }
+            return 0;
+        }
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
         }

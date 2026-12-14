@@ -181,6 +181,11 @@ set(LLAMA_CONTEXT_TEST_SRC
 )
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
+llama_build(test-ckpt-store.cpp)
+target_include_directories(test-ckpt-store PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+target_link_libraries(test-ckpt-store PRIVATE server-context)
+llama_test(test-ckpt-store)
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
@@ -230,6 +235,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 endif()
 
 llama_build(test-llama-archs.cpp)
+llama_test(test-llama-archs NAME test-lazy-kv ARGS --lazy-kv -s 1234)
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")

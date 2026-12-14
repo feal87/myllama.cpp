@@ -8,6 +8,7 @@
 #include "debug/mtmd-debug.h"
 
 #include "llama.h"
+#include "ggml-backend.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
 
@@ -1666,6 +1667,12 @@ private:
 mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
         const struct mtmd_context_params ctx_params) {
+    // attribute the mmproj (and its context) buffers to a distinct memory tag
+    struct mem_tag_guard {
+        mem_tag_guard()  { ggml_backend_mem_push("mmproj"); }
+        ~mem_tag_guard() { ggml_backend_mem_pop(); }
+    } mem_tag;
+
     try {
         return new mtmd_context(mmproj_fname, text_model, ctx_params);
     } catch (const std::exception & e) {

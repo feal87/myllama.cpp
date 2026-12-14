@@ -79,8 +79,6 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-ot, --override-tensor <tensor name pattern>=<buffer type>,...` | override tensor buffer type<br/>(env: LLAMA_ARG_OVERRIDE_TENSOR) |
 | `-cmoe, --cpu-moe` | keep all Mixture of Experts (MoE) weights in the CPU<br/>(env: LLAMA_ARG_CPU_MOE) |
 | `-ncmoe, --n-cpu-moe N` | keep the Mixture of Experts (MoE) weights of the first N layers in the CPU<br/>(env: LLAMA_ARG_N_CPU_MOE) |
-| `--moe-cache-mib N` | GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)<br/>(env: LLAMA_ARG_MOE_CACHE_MIB) |
-| `--moe-cache-cpu-share F` | share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: 0.00)<br/>(env: LLAMA_ARG_MOE_CACHE_CPU_SHARE) |
 | `-ncffn, --n-cpu-ffn N` | keep the dense FFN weights of the first N layers in the CPU<br/>(dense models; for MoE expert weights use --n-cpu-moe)<br/>(env: LLAMA_ARG_N_CPU_FFN) |
 | `-ngl, --gpu-layers, --n-gpu-layers N` | max. number of layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS) |
 | `-sm, --split-mode {none,layer,row,tensor}` | how to split the model across multiple GPUs, one of:<br/>- none: use one GPU only<br/>- layer (default): split layers and KV across GPUs (pipelined)<br/>- row: split weight across GPUs by rows (parallelized)<br/>- tensor: split weights and KV across GPUs (parallelized, EXPERIMENTAL)<br/>(env: LLAMA_ARG_SPLIT_MODE) |
@@ -167,8 +165,10 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-ctxcp, --ctx-checkpoints, --swa-checkpoints N` | max number of context checkpoints to create per slot (default: 32)[(more info)](https://github.com/ggml-org/llama.cpp/pull/15293)<br/>(env: LLAMA_ARG_CTX_CHECKPOINTS) |
 | `-cms, --checkpoint-min-step N` | minimum spacing between context checkpoints in tokens (default: 8192, 0 = no minimum)<br/>(env: LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT) |
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
+| `--cache-disk PATH` | persist prompt cache state under this directory and restore it after server restart<br/>(env: LLAMA_ARG_CACHE_DISK) |
+| `--cache-disk-max N` | set the maximum disk cache size in MiB (default: -1, -1 - no limit, 0 - disable)<br/>(env: LLAMA_ARG_CACHE_DISK_MAX) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
-| `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
+| `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires a prompt cache)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
 | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
 | `-sp, --special` | special tokens output enabled (default: false) |
@@ -1270,6 +1270,64 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:spec_decode_num_accepted_tokens_total` | Counter | Total draft tokens accepted by the target model (0 when spec-decode is off). |
 | `llamacpp:spec_decode_num_drafts_total` | Counter | Total speculative decoding verification steps (0 when spec-decode is off). |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
+
+#### MoE DIO cache metrics
+
+These metrics are for the direct-I/O MoE path (`--load-mode dio` on supported systems). The state gauges are always present. Detailed counters are emitted when the corresponding cache tier is active. Counters are cumulative for the lifetime of the `llama-server` process, including context reloads.
+
+| Metric | Type | Description |
+| ------ | ---------------------- | ----------- |
+| `llamacpp:moe_dio_active` | Gauge | Whether the direct-I/O MoE disk stage is active. |
+| `llamacpp:moe_decode_cache_enabled` | Gauge | Whether the RAM decode cache is enabled. |
+| `llamacpp:moe_decode_cache_active` | Gauge | Whether the RAM decode cache is active. |
+| `llamacpp:moe_decode_cache_residents` | Gauge | Current RAM decode-cache residents. |
+| `llamacpp:moe_decode_cache_capacity` | Gauge | Current RAM decode-cache capacity. |
+| `llamacpp:moe_decode_cache_resident_bytes` | Gauge | Current resident bytes in the RAM decode cache. |
+| `llamacpp:moe_decode_cache_locked_bytes` | Gauge | Bytes locked for the RAM decode cache. |
+| `llamacpp:moe_disk_l2_enabled` | Gauge | Whether the disk-stage L2 eviction pool is enabled. |
+| `llamacpp:moe_disk_l2_warm` | Gauge | Whether the RAM decode cache has reached full residency. |
+| `llamacpp:moe_disk_l2_entries` | Gauge | Current entries in the disk-stage L2 pool. |
+| `llamacpp:moe_disk_l2_capacity` | Gauge | Current capacity of the disk-stage L2 pool. |
+| `llamacpp:moe_vram_cache_enabled` | Gauge | Whether the VRAM MoE cache is enabled. |
+| `llamacpp:moe_vram_cache_active` | Gauge | Whether the VRAM MoE cache has an active layout. |
+| `llamacpp:moe_vram_cache_residents` | Gauge | Current VRAM MoE-cache residents. |
+| `llamacpp:moe_vram_cache_capacity` | Gauge | Current VRAM MoE-cache capacity. |
+| `llamacpp:moe_vram_cache_pool_bytes` | Gauge | Current VRAM MoE-cache pool size. |
+| `llamacpp:moe_vram_cache_budget_bytes` | Gauge | Current VRAM MoE-cache budget. |
+| `llamacpp:moe_routed_experts_total` | Counter | Routed expert selections observed during decode. |
+| `llamacpp:moe_decode_tokens_total` | Counter | Single-token decode ubatches observed by the expert system. |
+| `llamacpp:moe_experts_seen_total` | Counter | Distinct expert identities seen. |
+| `llamacpp:moe_decode_cache_hits_total` | Counter | Decode routes that found filled RAM-cache data. |
+| `llamacpp:moe_decode_cache_misses_total` | Counter | Decode routes that did not find filled RAM-cache data. |
+| `llamacpp:moe_decode_cache_fills_total` | Counter | RAM decode-cache resident fills. |
+| `llamacpp:moe_decode_cache_resident_changes_total` | Counter | RAM decode-cache resident membership changes. |
+| `llamacpp:moe_decode_cache_assigned_routes_total` | Counter | Decode routes that found an assigned RAM-cache slot. |
+| `llamacpp:moe_decode_cache_unassigned_routes_total` | Counter | Decode routes that found no assigned RAM-cache slot. |
+| `llamacpp:moe_decode_cache_base_routes_total` | Counter | Decode routes whose expert belongs to the base set. |
+| `llamacpp:moe_decode_cache_base_experts_used_total` | Counter | Base experts that have been routed at least once. |
+| `llamacpp:moe_decode_cache_dropped_routes_total` | Counter | Decode routes dropped by cache-aware opportunistic dropping. |
+| `llamacpp:moe_decode_cache_substituted_routes_total` | Counter | Decode routes served by a nearby resident expert instead of a disk read. |
+| `llamacpp:moe_decode_cache_substituted_bytes_total` | Counter | Disk read bytes skipped by expert substitution. |
+| `llamacpp:moe_decode_cache_routed_total` | Counter | Decode routes seen by the RAM decode cache (hits, misses, drops and substitutions). |
+| `llamacpp:moe_decode_cache_dropped_bytes_total` | Counter | Disk read bytes skipped by cache-aware opportunistic dropping. |
+| `llamacpp:moe_disk_l2_hits_total` | Counter | All disk-stage L2 lookup hits. |
+| `llamacpp:moe_disk_l2_misses_total` | Counter | All disk-stage L2 lookup misses. |
+| `llamacpp:moe_disk_l2_cold_lookups_total` | Counter | L2 lookups before RAM-cache warm-up completed. |
+| `llamacpp:moe_disk_l2_hit_bytes_total` | Counter | Bytes served by transient L2 hits. |
+| `llamacpp:moe_disk_l2_promotions_total` | Counter | RAM-cache fills served by the L2 pool. |
+| `llamacpp:moe_disk_l2_promotion_bytes_total` | Counter | Bytes copied from L2 into RAM-cache slots. |
+| `llamacpp:moe_disk_l2_evictions_total` | Counter | Entries evicted from the L2 pool. |
+| `llamacpp:moe_disk_l2_demotions_total` | Counter | RAM-cache entries copied into the L2 pool. |
+| `llamacpp:moe_disk_decode_fill_calls_total` | Counter | Decode-cache fill calls. |
+| `llamacpp:moe_disk_decode_fill_bytes_total` | Counter | Direct-read bytes submitted by decode fills. |
+| `llamacpp:moe_disk_decode_fill_microseconds_total` | Counter | Blocking time spent in decode-cache fills. |
+| `llamacpp:moe_vram_cache_route_hits_total` | Counter | Expert selections served from the VRAM cache. |
+| `llamacpp:moe_vram_cache_route_misses_total` | Counter | Host-path selections while the VRAM cache was active. |
+| `llamacpp:moe_vram_cache_resident_changes_total` | Counter | VRAM-cache resident membership changes. |
+| `llamacpp:moe_vram_cache_uploads_queued_total` | Counter | Expert uploads queued to the VRAM worker. |
+| `llamacpp:moe_vram_cache_uploads_succeeded_total` | Counter | Expert uploads published successfully. |
+| `llamacpp:moe_vram_cache_uploads_failed_total` | Counter | Failed expert uploads. |
+| `llamacpp:moe_vram_cache_rebalances_total` | Counter | VRAM-cache rebalances. |
 
 ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.
 

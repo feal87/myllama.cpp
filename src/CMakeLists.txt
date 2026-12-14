@@ -16,8 +16,17 @@ set(LLAMA_CORE_SOURCES
     llama-chat.cpp
     llama-context.cpp
     llama-cparams.cpp
+    llama-dense-vram.cpp
+    llama-dense-vram.h
+    llama-disk-buft.cpp
+    llama-disk-buft.h
+    llama-disk-stage.cpp
+    llama-disk-stage.h
+    llama-expert-base.cpp
+    llama-expert-base.h
     llama-grammar.cpp
     llama-graph.cpp
+    llama-hot-experts.cpp
     llama-hparams.cpp
     llama-impl.cpp
     llama-io.cpp
@@ -28,7 +37,6 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-msa.cpp
     llama-kv-cache-dsv4.cpp
     llama-memory.cpp
-    llama-moe-cache.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp
@@ -37,6 +45,7 @@ set(LLAMA_CORE_SOURCES
     llama-model-loader.cpp
     llama-model-saver.cpp
     llama-model.cpp
+    llama-moecache.cpp
     llama-quant.cpp
     llama-sampler.cpp
     llama-vocab.cpp
@@ -65,7 +74,7 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
 
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
-target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
 target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 

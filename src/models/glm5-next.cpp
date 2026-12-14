@@ -141,7 +141,11 @@ void llama_model_glm5_next::load_arch_tensors(llama_model_loader & ml) {
             const int64_t kpool          = hparams.indexer_kpool;
 
             const bool full = i >= n_layer || hparams.is_indexer_full(i);
-            const int  iflags = flags | (full ? 0 : TENSOR_NOT_REQUIRED);
+            // dense attention over the MLA cache: the indexer graph is never
+            // built, so skip its weights. TENSOR_SKIP keeps the file's tensor
+            // count intact while loading and allocating nothing.
+            const int  iflags = flags | (full ? 0 : TENSOR_NOT_REQUIRED) |
+                                (!hparams.sparse_attn ? TENSOR_SKIP : 0);
 
             layer.indexer_k_norm     = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,     "weight", i), {n_embd_indexer}, iflags);
             layer.indexer_k_norm_b   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,     "bias",   i), {n_embd_indexer}, iflags);
@@ -673,7 +677,9 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
     auto * inp_hyb   = build_inp_mem_hybrid_k();
     auto * inp_rs    = inp_hyb->get_recr();
     auto * inp_attn  = inp_hyb->get_attn();
-    auto * inp_kpool = build_inp_kpool(mctx_hyb);
+    // dense attention needs none of the indexer plumbing: no pool inputs, no
+    // indexer cache traffic, no top-k selection
+    auto * inp_kpool = hparams.sparse_attn ? build_inp_kpool(mctx_hyb) : nullptr;
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
@@ -724,6 +730,10 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
         cur = ffn_hc.cur;
         cb(cur, "hc_ffn_pre", il);
 
+        ggml_build_forward_expand(gf, residual);
+        ggml_build_forward_expand(gf, post);
+        ggml_build_forward_expand(gf, comb);
+
         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
@@ -735,6 +745,19 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
                     nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);
         } else {
+            // build the shared expert inside build_moe_ffn so it is emitted
+            // between the host expert chain and the VRAM cache chain: the GPU
+            // can launch it while the host experts (and their disk reads) run
+            llm_graph_build_shexp_fn build_shexp = [this, il](ggml_tensor * inp) -> ggml_tensor * {
+                ggml_tensor * ffn_shexp = build_ffn(inp,
+                        this->model.layers[il].ffn_up_shexp,   nullptr, nullptr,
+                        this->model.layers[il].ffn_gate_shexp, nullptr, nullptr,
+                        this->model.layers[il].ffn_down_shexp, nullptr, nullptr,
+                        nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+                cb(ffn_shexp, "ffn_shexp", il);
+                return ffn_shexp;
+            };
+
             ggml_tensor * moe_out = build_moe_ffn(cur,
                     layer.ffn_gate_inp,
                     layer.ffn_up_exps,
@@ -745,23 +768,16 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params) :
                     LLM_FFN_SILU, hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
-                    il);
-            cb(moe_out, "ffn_moe_out", il);
-
-            ggml_tensor * ffn_shexp = build_ffn(cur,
-                    layer.ffn_up_shexp,   nullptr,
-                    layer.ffn_gate_shexp, nullptr,
-                    layer.ffn_down_shexp, nullptr,
-                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-            cb(ffn_shexp, "ffn_shexp", il);
-
-            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+                    il,
+                    nullptr, nullptr,
+                    nullptr, nullptr, build_shexp);
+            cur = moe_out;
             cb(cur, "ffn_out", il);
         }
 
         inpL = build_hc_post(cur, residual, ffn_hc.post, ffn_hc.comb, il);
         inpL = build_cvec(inpL, il);
-        cb(inpL, "l_out", il);
+        cb(inpL, "l_last", il);
     }
 
     // narrow to the output tokens, then collapse the streams
@@ -1048,7 +1064,10 @@ llama_model_glm5_next::graph::build_dsa_layer(
     ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
     ggml_tensor * sel = prev_sel;
-    if (il >= (int) hparams.n_layer() || hparams.is_indexer_full(il)) { // the NextN block always has a full indexer
+    if (!hparams.sparse_attn) {
+        // dense: every cached latent is visible, causality is already in kq_mask
+        sel = kq_mask;
+    } else if (il >= (int) hparams.n_layer() || hparams.is_indexer_full(il)) { // the NextN block always has a full indexer
         sel = build_kpool_select(cur, qr, layer, mctx_hyb, inp_kpool, il);
 
         // the selection replaces the kq_mask: split it into the streams of the K view
@@ -1065,7 +1084,8 @@ llama_model_glm5_next::graph::build_dsa_layer(
 
     cb(sel, "kq_mask_dsa", il);
 
-    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
+    ggml_tensor * out = build_attn_mha(q_absorbed, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b,
+                                       !hparams.sparse_attn ? 0 : (int64_t) inp_kpool->n_sel, kq_scale, il);
     cb(out, "kqv_out", il);
 
     out = build_lora_mm(layer.wo, out);

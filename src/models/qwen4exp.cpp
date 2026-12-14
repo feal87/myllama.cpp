@@ -4,8 +4,663 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <exception>
+#include <mutex>
+#include <string>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+#include <vector>
+
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#else
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <malloc.h>
+#include <windows.h>
+#endif
+
+llama_model_qwen4exp::llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+llama_model_qwen4exp::~llama_model_qwen4exp() = default;
+
+#ifdef _WIN32
+static std::string ple_win_error(DWORD error) {
+    LPSTR buffer = nullptr;
+    const DWORD size = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                      FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, error, 0,
+                                      reinterpret_cast<LPSTR>(&buffer), 0, nullptr);
+    if (!size) {
+        return format("Win32 error code: %lu", (unsigned long) error);
+    }
+    std::string result(buffer, size);
+    LocalFree(buffer);
+    return result;
+}
+
+static HANDLE ple_open_file(const std::string & path) {
+    const int size = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    if (size <= 0) {
+        return INVALID_HANDLE_VALUE;
+    }
+
+    std::vector<wchar_t> wide_path(size);
+    if (MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wide_path.data(), size) <= 0) {
+        return INVALID_HANDLE_VALUE;
+    }
+
+    return CreateFileW(wide_path.data(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+}
+
+struct ple_win_handle {
+    HANDLE handle;
+
+    ~ple_win_handle() {
+        if (handle != INVALID_HANDLE_VALUE && handle != nullptr) {
+            CloseHandle(handle);
+        }
+    }
+};
+#endif
+
+// Direct-read path for the lazy PLE table (--lazy-mode on-direct).
+// The n-gram row indices of a whole ubatch are known host-side before the graph
+// runs, so the rows can be read with explicit offset reads instead of demand-
+// faulting file pages in through the mmap. Rows are sorted (dedup + ascending
+// file offsets) and read by a small set of worker threads. The table stays on
+// disk; the kernel page cache provides reuse across ubatches.
+struct llama_model_qwen4exp::ple_direct_reader {
+#ifdef _WIN32
+    ple_direct_reader(HANDLE handle, size_t base, size_t row_size, int64_t n_rows, int n_threads,
+                      enum ggml_type type, int64_t head_dim, size_t cache_bytes)
+        : handle(handle), base(base), row_size(row_size), n_rows(n_rows), n_threads(n_threads),
+          head_dim(head_dim), to_float(type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(type)->to_float),
+          cache_bytes(cache_bytes) {
+#else
+    ple_direct_reader(int fd, size_t base, size_t row_size, int64_t n_rows, int n_threads,
+                      enum ggml_type type, int64_t head_dim, size_t cache_bytes)
+        : fd(fd), base(base), row_size(row_size), n_rows(n_rows), n_threads(n_threads),
+          head_dim(head_dim), to_float(type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(type)->to_float),
+          cache_bytes(cache_bytes) {
+#endif
+        // F32 rows have no dequantizer; they are staged as-is, like ggml_get_rows
+        GGML_ASSERT((type == GGML_TYPE_F32 || to_float != nullptr) && head_dim > 0);
+
+        if (cache_bytes > 0) {
+            cache.init(row_size, cache_bytes);
+            LLAMA_LOG_INFO("%s: PLE row cache: %u slots, %.1f MiB payload for %" PRId64 " rows\n",
+                           __func__, cache.n_slots, cache.payload_bytes() / (1024.0 * 1024.0), n_rows);
+        }
+    }
+    ~ple_direct_reader() {
+#ifdef _WIN32
+        if (handle != INVALID_HANDLE_VALUE && handle != nullptr) {
+            CloseHandle(handle);
+        }
+#else
+        if (fd >= 0) {
+            ::close(fd);
+        }
+#endif
+    }
+
+#ifdef _WIN32
+    const HANDLE   handle;
+#else
+    const int      fd;
+#endif
+    const size_t   base;       // file offset of row 0
+    const size_t   row_size;   // bytes per quantized row
+    const int64_t  n_rows;
+    const int      n_threads;  // in-flight read workers
+    const int64_t  head_dim;   // F32 elements per staged row
+    ggml_to_float_t to_float;  // same dequantizer the ggml_get_rows CPU kernel uses
+    const size_t   cache_bytes; // PLE row cache budget, 0 = disabled
+
+    // Read-through segmented LRU of quantized PLE table rows, keyed by row id.
+    // A compact open-addressed index maps row id -> slot; the SLRU order is an
+    // intrusive doubly-linked list over the slots. Per slot: row_size payload
+    // bytes plus 21 bytes of metadata (key, two links, segment, hash load).
+    struct row_cache {
+        static constexpr uint32_t EMPTY = 0xFFFFFFFFu;
+        static constexpr uint32_t TOMB  = 0xFFFFFFFEu;
+
+        size_t   row_size = 0;
+        uint32_t n_slots  = 0;
+        uint32_t mask     = 0;
+        uint32_t prot_cap = 0;
+
+        std::vector<uint8_t>  payload;  // n_slots * row_size
+        std::vector<uint32_t> slot_key; // 0 empty, else key + 1
+        std::vector<int32_t>  slot_prev;
+        std::vector<int32_t>  slot_next;
+        std::vector<uint8_t>  slot_seg; // 0 probation, 1 protected
+        std::vector<uint32_t> table;    // slot + 1, EMPTY or TOMB
+
+        int32_t  free_head = -1;
+        int32_t  prob_head = -1, prob_tail = -1;
+        int32_t  prot_head = -1, prot_tail = -1;
+        uint32_t prob_count = 0, prot_count = 0;
+        uint32_t n_tomb = 0;
+
+        uint64_t n_hits  = 0;
+        uint64_t n_miss  = 0;
+        uint64_t n_evict = 0;
+
+        // snapshot at the previous stats report, for the delta line
+        uint64_t prev_hits  = 0;
+        uint64_t prev_miss  = 0;
+        uint64_t prev_evict = 0;
+
+        mutable std::mutex mu;
+
+        static uint32_t hash(uint32_t k) {
+            k ^= k >> 16;
+            k *= 0x7feb352du;
+            k ^= k >> 15;
+            k *= 0x846ca68bu;
+            k ^= k >> 16;
+            return k;
+        }
+
+        void init(size_t rs, size_t bytes) {
+            row_size = rs;
+            // ~21 B of metadata per slot (key, two links, segment, hash load);
+            // 24 leaves headroom for the power-of-two table
+            n_slots = (uint32_t) std::max<size_t>(1, bytes / (row_size + 24));
+            uint32_t ts = 1;
+            while (ts < (uint32_t) n_slots * 2) {
+                ts <<= 1;
+            }
+            mask = ts - 1;
+            table.assign(ts, EMPTY);
+            payload.assign((size_t) n_slots * row_size, 0);
+            slot_key.assign(n_slots, 0);
+            slot_prev.assign(n_slots, -1);
+            slot_next.assign(n_slots, -1);
+            slot_seg.assign(n_slots, 0);
+            for (int32_t s = (int32_t) n_slots - 1; s >= 0; --s) {
+                slot_next[(size_t) s] = free_head;
+                free_head = s;
+            }
+            prot_cap = (uint32_t) ((size_t) n_slots * 4 / 5);
+        }
+
+        uint32_t live() const { return prob_count + prot_count; }
+        size_t payload_bytes() const { return (size_t) n_slots * row_size; }
+
+        void free_push(int32_t s) {
+            slot_prev[(size_t) s] = -1;
+            slot_next[(size_t) s] = free_head;
+            free_head = s;
+        }
+        int32_t free_pop() {
+            const int32_t s = free_head;
+            free_head = slot_next[(size_t) s];
+            return s;
+        }
+
+        void lpush(int32_t & h, int32_t & t, uint32_t & c, int32_t s) {
+            slot_prev[(size_t) s] = -1;
+            slot_next[(size_t) s] = h;
+            if (h != -1) {
+                slot_prev[(size_t) h] = s;
+            } else {
+                t = s;
+            }
+            h = s;
+            c++;
+        }
+        void ldel(int32_t & h, int32_t & t, uint32_t & c, int32_t s) {
+            const int32_t p = slot_prev[(size_t) s];
+            const int32_t n = slot_next[(size_t) s];
+            if (p != -1) {
+                slot_next[(size_t) p] = n;
+            } else {
+                h = n;
+            }
+            if (n != -1) {
+                slot_prev[(size_t) n] = p;
+            } else {
+                t = p;
+            }
+            c--;
+        }
+
+        int32_t hash_find(uint32_t kp1) const {
+            uint32_t i = hash(kp1) & mask;
+            for (;;) {
+                const uint32_t e = table[i];
+                if (e == EMPTY) {
+                    return -1;
+                }
+                if (e != TOMB && slot_key[e - 1] == kp1) {
+                    return (int32_t) (e - 1);
+                }
+                i = (i + 1) & mask;
+            }
+        }
+        void hash_put(uint32_t kp1, int32_t slot) {
+            uint32_t i = hash(kp1) & mask;
+            int32_t  tomb = -1;
+            for (;;) {
+                const uint32_t e = table[i];
+                if (e == EMPTY) {
+                    if (tomb >= 0) {
+                        table[(size_t) tomb] = (uint32_t) slot + 1;
+                        n_tomb--;
+                    } else {
+                        table[i] = (uint32_t) slot + 1;
+                    }
+                    return;
+                }
+                if (e == TOMB && tomb < 0) {
+                    tomb = (int32_t) i;
+                }
+                i = (i + 1) & mask;
+            }
+        }
+        void hash_erase(uint32_t kp1) {
+            uint32_t i = hash(kp1) & mask;
+            for (;;) {
+                const uint32_t e = table[i];
+                if (e == EMPTY) {
+                    return;
+                }
+                if (e != TOMB && slot_key[e - 1] == kp1) {
+                    table[i] = TOMB;
+                    n_tomb++;
+                    return;
+                }
+                i = (i + 1) & mask;
+            }
+        }
+        void rehash() {
+            std::fill(table.begin(), table.end(), EMPTY);
+            n_tomb = 0;
+            for (uint32_t s = 0; s < n_slots; ++s) {
+                if (slot_key[s] != 0) {
+                    hash_put(slot_key[s], (int32_t) s);
+                }
+            }
+        }
+
+        void trim() {
+            while (prot_count > prot_cap) {
+                const int32_t s = prot_tail;
+                ldel(prot_head, prot_tail, prot_count, s);
+                slot_seg[(size_t) s] = 0;
+                lpush(prob_head, prob_tail, prob_count, s);
+            }
+        }
+        void evict_one() {
+            int32_t s;
+            if (prob_tail != -1) {
+                s = prob_tail;
+                ldel(prob_head, prob_tail, prob_count, s);
+            } else {
+                s = prot_tail;
+                ldel(prot_head, prot_tail, prot_count, s);
+            }
+            if (slot_key[(size_t) s] != 0) {
+                hash_erase(slot_key[(size_t) s]);
+            }
+            slot_key[(size_t) s] = 0;
+            slot_seg[(size_t) s] = 0;
+            free_push(s);
+            n_evict++;
+        }
+
+        // copy the cached row into dst; false on miss
+        bool lookup(uint32_t key, uint8_t * dst) {
+            std::lock_guard<std::mutex> lock(mu);
+            const int32_t s = hash_find(key + 1);
+            if (s < 0) {
+                n_miss++;
+                return false;
+            }
+            if (slot_seg[(size_t) s] == 0) {
+                ldel(prob_head, prob_tail, prob_count, s);
+                slot_seg[(size_t) s] = 1;
+                lpush(prot_head, prot_tail, prot_count, s);
+                trim();
+            } else {
+                ldel(prot_head, prot_tail, prot_count, s);
+                lpush(prot_head, prot_tail, prot_count, s);
+            }
+            std::memcpy(dst, payload.data() + (size_t) s * row_size, row_size);
+            n_hits++;
+            return true;
+        }
+
+        void insert(uint32_t key, const uint8_t * src) {
+            std::lock_guard<std::mutex> lock(mu);
+            const uint32_t kp1   = key + 1;
+            const int32_t  found = hash_find(kp1);
+            if (found >= 0) {
+                std::memcpy(payload.data() + (size_t) found * row_size, src, row_size);
+                return; // a concurrent gather won the race: refresh in place
+            }
+            if (free_head < 0) {
+                evict_one();
+            }
+            const int32_t s = free_pop();
+            std::memcpy(payload.data() + (size_t) s * row_size, src, row_size);
+            slot_key[(size_t) s] = kp1;
+            slot_seg[(size_t) s] = 0;
+            lpush(prob_head, prob_tail, prob_count, s);
+            hash_put(kp1, s);
+            if ((size_t) n_tomb * 4 > table.size()) {
+                rehash();
+            }
+        }
+    };
+
+    mutable row_cache cache;
+
+    void print_stats() const {
+        if (cache_bytes == 0) {
+            return;
+        }
+        // gather under the lock, log after unlocking: the console write is
+        // synchronous on Windows and must not block the gather worker
+        uint64_t look = 0, d_hit = 0, d_look = 0, d_evict = 0;
+        uint64_t n_hits = 0, n_evict = 0;
+        uint32_t n_live = 0, n_slots = 0;
+        size_t   n_payload = 0;
+        {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            n_hits  = cache.n_hits;
+            n_evict = cache.n_evict;
+            look    = n_hits + cache.n_miss;
+            d_hit   = n_hits - cache.prev_hits;
+            d_look  = d_hit + (cache.n_miss - cache.prev_miss);
+            d_evict = n_evict - cache.prev_evict;
+            n_live    = cache.live();
+            n_slots   = cache.n_slots;
+            n_payload = cache.payload_bytes();
+            cache.prev_hits  = n_hits;
+            cache.prev_miss  = cache.n_miss;
+            cache.prev_evict = n_evict;
+        }
+
+        LLAMA_LOG_INFO("[ple-cache] hit=%.1f%% (%" PRIu64 "/%" PRIu64 " rows)"
+                       " | slots=%u/%u live (%.1f MiB payload) | evictions=%" PRIu64 "\n",
+                       look ? 100.0 * n_hits / look : 0.0, n_hits, look,
+                       n_live, n_slots, n_payload / (1024.0 * 1024.0), n_evict);
+        LLAMA_LOG_INFO("[ple-cache] delta hit=%.1f%% (%" PRIu64 "/%" PRIu64 " rows) | evictions=%" PRIu64 "\n",
+                       d_look ? 100.0 * (double) d_hit / (double) d_look : 0.0, d_hit, d_look, d_evict);
+    }
+
+    // fill dst with the n gathered rows, dequantized to F32:
+    // dst[slot * head_dim, ...) = to_float(table[rows[slot]])
+    // throws on IO errors; never lets an exception escape a worker thread
+    void gather(const int32_t * rows, int64_t n, float * dst) const {
+        std::vector<std::pair<int32_t, int32_t>> pairs; // (row, dst slot)
+        pairs.reserve(n);
+        for (int64_t i = 0; i < n; ++i) {
+            GGML_ASSERT(rows[i] >= 0 && (int64_t) rows[i] < n_rows);
+            pairs.emplace_back(rows[i], (int32_t) i);
+        }
+
+        std::sort(pairs.begin(), pairs.end()); // equal rows adjacent, file order
+
+        // split into cache hits (filled here) and misses (read from disk below)
+        std::vector<std::pair<int32_t, int32_t>> misses;
+        if (cache_bytes > 0) {
+            misses.reserve(pairs.size());
+            std::vector<uint8_t> cached_row(row_size);
+            for (size_t i = 0; i < pairs.size(); ) {
+                size_t j = i;
+                while (j + 1 < pairs.size() && pairs[j + 1].first == pairs[i].first) {
+                    ++j;
+                }
+                if (cache.lookup((uint32_t) pairs[i].first, cached_row.data())) {
+                    for (size_t k = i; k <= j; ++k) {
+                        store_row(cached_row.data(), dst + (size_t) pairs[k].second * head_dim);
+                    }
+                } else {
+                    for (size_t k = i; k <= j; ++k) {
+                        misses.push_back(pairs[k]);
+                    }
+                }
+                i = j + 1;
+            }
+        }
+
+        const std::vector<std::pair<int32_t, int32_t>> & todo = cache_bytes > 0 ? misses : pairs;
+        if (todo.empty()) {
+            return;
+        }
+
+        // decodes gather a handful of rows; threads are not worth it there
+        const int64_t m = (int64_t) todo.size();
+        const int n_workers = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, m / 32));
+
+        // worker w reads rows todo[m*w/n_workers, m*(w+1)/n_workers)
+        auto run_chunk = [&](int w, std::exception_ptr & err) {
+            try {
+                run_range(todo, m * w / n_workers, m * (w + 1) / n_workers, dst, cache_bytes > 0);
+            } catch (...) {
+                err = std::current_exception();
+            }
+        };
+
+        // an exception leaving a joinable std::thread, or destroying one,
+        // terminates the process; keep worker creation failure-safe
+        std::vector<std::exception_ptr> errs(n_workers);
+        std::vector<std::thread> workers;
+        try {
+            for (int w = 1; w < n_workers; ++w) {
+                workers.emplace_back([&run_chunk, &errs, w]() {
+                    run_chunk(w, errs[w]);
+                });
+            }
+        } catch (...) {
+            for (auto & t : workers) {
+                t.join();
+            }
+            throw;
+        }
+
+        run_chunk(0, errs[0]); // this thread takes the first chunk
+        for (auto & t : workers) {
+            t.join();
+        }
+
+        for (const auto & err : errs) {
+            if (err) {
+                std::rethrow_exception(err);
+            }
+        }
+    }
+
+private:
+    void store_row(const uint8_t * qrow, float * dst_row) const {
+        if (to_float) {
+            to_float(qrow, dst_row, head_dim);
+        } else {
+            std::memcpy(dst_row, qrow, (size_t) head_dim * sizeof(float));
+        }
+    }
+
+    void run_range(const std::vector<std::pair<int32_t, int32_t>> & pairs,
+                   int64_t begin, int64_t end, float * dst, bool cache_fill) const {
+#ifdef _WIN32
+        // the handle is FILE_FLAG_NO_BUFFERING (same flags as the disk-stage slab
+        // reads), so every read must be sector-aligned in offset, length AND buffer.
+        // Keep `qd` reads in flight: one 4 KiB read at a time leaves the gather
+        // latency bound (128 KiB in flight gives ~840 MB/s), qd of 8 per worker
+        // matches the slab's queue depth and reaches disk bandwidth
+        constexpr size_t sector = 4096;
+        constexpr int    qd     = 8;
+
+        struct flight {
+            OVERLAPPED ov;
+            HANDLE     ev      = nullptr;
+            uint8_t *  buf     = nullptr;
+            size_t     cap     = 0;
+            size_t     head    = 0;
+            size_t     rlen    = 0;
+            int64_t    run_beg = 0;
+            int64_t    run_end = 0; // inclusive
+        };
+
+        flight f[qd];
+        int issued = 0; // reads issued in the current window
+        try {
+            for (int r = 0; r < qd; ++r) {
+                f[r].ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                if (f[r].ev == nullptr) {
+                    throw std::runtime_error(format("PLE direct read event creation failed: %s", ple_win_error(GetLastError()).c_str()));
+                }
+            }
+
+            for (int64_t i = begin; i < end; ) {
+                int nr = 0;
+                int64_t k = i;
+                while (nr < qd && k < end) {
+                    int64_t j = k;
+                    while (j + 1 < end && pairs[j + 1].first == pairs[k].first) {
+                        ++j; // dedup: one read serves the whole run
+                    }
+                    f[nr].run_beg = k;
+                    f[nr].run_end = j;
+                    ++nr;
+                    k = j + 1;
+                }
+
+                // issue the whole window before reaping any of it
+                issued = 0;
+                for (int r = 0; r < nr; ++r) {
+                    const size_t off  = base + (size_t) pairs[f[r].run_beg].first * row_size;
+                    const size_t aoff = off & ~(sector - 1);
+                    f[r].head = off - aoff;
+                    f[r].rlen = (f[r].head + row_size + sector - 1) & ~(sector - 1);
+
+                    if (f[r].cap < f[r].rlen) {
+                        _aligned_free(f[r].buf);
+                        f[r].buf = (uint8_t *) _aligned_malloc(f[r].rlen, sector);
+                        if (f[r].buf == nullptr) {
+                            throw std::runtime_error("PLE direct read bounce buffer allocation failed");
+                        }
+                        f[r].cap = f[r].rlen;
+                    }
+
+                    f[r].ov           = {};
+                    f[r].ov.hEvent    = f[r].ev;
+                    f[r].ov.Offset    = (DWORD) aoff;
+                    f[r].ov.OffsetHigh = (DWORD) (aoff >> 32);
+                    ResetEvent(f[r].ev);
+
+                    DWORD n_read = 0;
+                    if (!ReadFile(handle, f[r].buf, (DWORD) f[r].rlen, &n_read, &f[r].ov)) {
+                        const DWORD error = GetLastError();
+                        if (error != ERROR_IO_PENDING) {
+                            throw std::runtime_error(format("PLE direct read of %zu bytes at file offset %zu failed: %s",
+                                    f[r].rlen, aoff, ple_win_error(error).c_str()));
+                        }
+                    }
+                    ++issued;
+                }
+
+                for (int r = 0; r < nr; ++r) {
+                    DWORD n_read = 0;
+                    if (!GetOverlappedResult(handle, &f[r].ov, &n_read, TRUE)) {
+                        throw std::runtime_error(format("PLE direct read of %zu bytes failed: %s",
+                                f[r].rlen, ple_win_error(GetLastError()).c_str()));
+                    }
+                    if (n_read < f[r].head + row_size) {
+                        throw std::runtime_error(format("PLE direct read of %zu bytes failed: unexpected EOF", f[r].rlen));
+                    }
+
+                    float * first = dst + (size_t) pairs[f[r].run_beg].second * head_dim;
+                    if (to_float) {
+                        to_float(f[r].buf + f[r].head, first, head_dim);
+                    } else {
+                        memcpy(first, f[r].buf + f[r].head, (size_t) head_dim * sizeof(float));
+                    }
+                    for (int64_t kk = f[r].run_beg + 1; kk <= f[r].run_end; ++kk) {
+                        memcpy(dst + (size_t) pairs[kk].second * head_dim, first, (size_t) head_dim * sizeof(float));
+                    }
+                    if (cache_fill) {
+                        cache.insert((uint32_t) pairs[f[r].run_beg].first, f[r].buf + f[r].head);
+                    }
+                }
+
+                i = k;
+            }
+        } catch (...) {
+            // drain the reads already issued before the buffers they land in go away
+            for (int r = 0; r < issued; ++r) {
+                DWORD n_read = 0;
+                GetOverlappedResult(handle, &f[r].ov, &n_read, TRUE);
+            }
+            for (int r = 0; r < qd; ++r) {
+                _aligned_free(f[r].buf);
+                if (f[r].ev != nullptr) {
+                    CloseHandle(f[r].ev);
+                }
+            }
+            throw;
+        }
+        for (int r = 0; r < qd; ++r) {
+            _aligned_free(f[r].buf);
+            CloseHandle(f[r].ev);
+        }
+#else
+        std::vector<uint8_t> bounce(row_size);
+        for (int64_t i = begin; i < end; ) {
+            int64_t j = i;
+            while (j + 1 < end && pairs[j + 1].first == pairs[i].first) {
+                ++j; // dedup: one read serves the whole run
+            }
+            const size_t off = base + (size_t) pairs[i].first * row_size;
+            for (size_t done = 0; done < row_size; ) {
+                const ssize_t n_read = ::pread(fd, bounce.data() + done, row_size - done, off + done);
+                if (n_read < 0 && errno == EINTR) {
+                    continue; // interrupted by a signal without SA_RESTART
+                }
+                if (n_read <= 0) {
+                    throw std::runtime_error(format("PLE direct read of %zu bytes at file offset %zu failed: %s",
+                            row_size, off, n_read == 0 ? "unexpected EOF" : strerror(errno)));
+                }
+                done += n_read;
+            }
+            float * first = dst + (size_t) pairs[i].second * head_dim;
+            if (to_float) {
+                to_float(bounce.data(), first, head_dim);
+            } else {
+                memcpy(first, bounce.data(), (size_t) head_dim * sizeof(float));
+            }
+            for (int64_t k = i + 1; k <= j; ++k) {
+                memcpy(dst + (size_t) pairs[k].second * head_dim, first, (size_t) head_dim * sizeof(float));
+            }
+            if (cache_fill) {
+                cache.insert((uint32_t) pairs[i].first, bounce.data());
+            }
+            i = j + 1;
+        }
+#endif
+    }
+};
+
+void llama_model_qwen4exp::print_extra_stats() const {
+    if (ple_reader) {
+        ple_reader->print_stats();
+    }
+}
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -69,12 +724,13 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         if (r == 0) {
             continue;
         }
-        if (hparams.indexer_kpool != 0 && r != hparams.indexer_kpool) {
+        // full attention never reads the pools, so only the sparse path needs the ratios to agree
+        if (hparams.sparse_attn && hparams.indexer_kpool != 0 && r != hparams.indexer_kpool) {
             throw std::runtime_error(format("QSA layers must share one compress ratio, got %u and %u", hparams.indexer_kpool, r));
         }
         hparams.indexer_kpool = r;
     }
-    if (hparams.indexer_kpool == 1 || (hparams.indexer_kpool > 0 && hparams.indexer_top_k % hparams.indexer_kpool != 0)) {
+    if (hparams.sparse_attn && (hparams.indexer_kpool == 1 || (hparams.indexer_kpool > 0 && hparams.indexer_top_k % hparams.indexer_kpool != 0))) {
         throw std::runtime_error(format("QSA needs a compress ratio above 1 that divides the budget, got %u and %u",
                                         hparams.indexer_kpool, hparams.indexer_top_k));
     }
@@ -167,6 +823,40 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         }
     }
 
+    // the sparse-attention layers are the ones the indexer serves. All-zero compress_ratios means
+    // dense attention everywhere, which is the mode that keeps long-range recall, so sparse
+    // attention must never activate silently: a converter or a loader that reconstructs the
+    // ratios would otherwise turn it back on without a trace
+    {
+        uint32_t n_qsa  = 0;
+        uint32_t n_full = 0;
+
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (hparams.is_recr(il)) {
+                continue;
+            }
+
+            n_full++;
+
+            if (hparams.dsv4_compress_ratios[il] > 0) {
+                n_qsa++;
+            }
+        }
+
+        if (n_qsa == 0) {
+            LLAMA_LOG_INFO("%s: sparse attention (QSA) inactive, all %u dense-attention layers run full attention\n",
+                    __func__, n_full);
+        } else if (!hparams.sparse_attn) {
+            LLAMA_LOG_INFO("%s: sparse attention (QSA) available on %u of %u dense-attention layers but disabled, "
+                           "running full attention (enable --sparse-attn)\n",
+                    __func__, n_qsa, n_full);
+        } else {
+            LLAMA_LOG_WARN("%s: sparse attention (QSA) ACTIVE on %u of %u dense-attention layers, "
+                           "long-range context is limited to the indexer budget\n",
+                    __func__, n_qsa, n_full);
+        }
+    }
+
     switch (hparams.n_layer()) {
         case 40: type = LLM_TYPE_35B_A3B; break;
         case 48: type = LLM_TYPE_A3B; break;
@@ -210,7 +900,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // the converter pads the table; a model synthesised from metadata has no tensor to ask
         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
-        if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
+        const auto * ple_w = ml.get_weight(ple_name.c_str());
+        if (ple_w != nullptr) {
             if (ple_w->tensor->ne[1] < ple_rows) {
                 throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
                                                 ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
@@ -224,6 +915,58 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
             throw std::runtime_error(format("%s must be F32", per_layer_tok_embd_s->name));
+        }
+        // --lazy-mode on-direct: read the gathered rows with explicit offset reads
+        // instead of faulting them in through the mmap
+        if (ml.lazy.mode == LLAMA_LAZY_MODE_DIRECT && ple_w != nullptr && per_layer_tok_embd_s == nullptr) {
+            const auto & file = ml.files[ple_w->idx];
+#ifdef _WIN32
+            ple_win_handle direct_handle{ple_open_file(file->name())};
+            if (direct_handle.handle == INVALID_HANDLE_VALUE) {
+                LLAMA_LOG_WARN("%s: could not open %s for direct reads (%s), using lazy mmap reads\n",
+                        __func__, file->name().c_str(), ple_win_error(GetLastError()).c_str());
+            } else {
+#else
+            // an independent buffered descriptor: dup() would share the loader's
+            // open file description, whose readahead advice and O_DIRECT flag
+            // (init_mappings applies POSIX_FADV_SEQUENTIAL, --load-mode dio)
+            // would fight the small scattered row reads
+            const int fd = ::open(file->name().c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                // e.g. a FILE*-backed model has no reopenable path; the tensor is
+                // still lazy, so keep serving it through the mmap reads
+                LLAMA_LOG_WARN("%s: could not open %s for direct reads (%s), using lazy mmap reads\n",
+                        __func__, file->name().c_str(), strerror(errno));
+            } else {
+#ifdef __linux__
+                // rows are tiny and scattered, so sequential readahead would be
+                // pure waste; Darwin has no posix_fadvise
+                ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+#endif
+                // in-flight reads are IO queue depth, not compute; 2x cores worked
+                // well on NVMe and stays sane on smaller machines
+                const int n_threads = 2 * (int) std::max(1u, std::thread::hardware_concurrency());
+                const size_t ple_cache_bytes = (size_t) std::max(0, params.ple_cache_mib) * 1024 * 1024;
+
+#ifdef _WIN32
+                ple_reader = std::make_unique<ple_direct_reader>(direct_handle.handle, ple_w->offs,
+#else
+                ple_reader = std::make_unique<ple_direct_reader>(fd, ple_w->offs,
+#endif
+                        ggml_row_size(per_layer_tok_embd->type, per_layer_tok_embd->ne[0]), ple_rows, n_threads,
+                        per_layer_tok_embd->type, hparams.ple_head_dim, ple_cache_bytes);
+
+                LLAMA_LOG_INFO("%s: PLE direct read enabled: %" PRId64 " rows of %zu bytes at file offset %zu, %d threads\n",
+                        __func__, ple_rows, ple_reader->row_size, ple_w->offs, n_threads);
+
+                // the reader serves this tensor itself, so the file needs no
+                // mapping and the tensor is never materialized at load
+                ml.lazy.set_direct(ple_w->idx, ple_name);
+#ifdef _WIN32
+                direct_handle.handle = INVALID_HANDLE_VALUE;
+#endif
+            }
         }
     }
 
@@ -1514,6 +2257,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    // shared experts, as in the Qwen3Next reference; built inside build_moe_ffn
+    // so that they land before the VRAM cache chain in the graph and can be
+    // launched together with it while the host experts run
+    llm_graph_build_shexp_fn build_shexp = nullptr;
+    if (model.layers[il].ffn_up_shexp != nullptr) {
+        build_shexp = [this, il](ggml_tensor * inp) -> ggml_tensor * {
+            ggml_tensor * ffn_shexp =
+                build_ffn(inp,
+                    model.layers[il].ffn_up_shexp, NULL,
+                    model.layers[il].ffn_gate_shexp, NULL,
+                    model.layers[il].ffn_down_shexp, NULL,
+                    NULL,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(ffn_shexp, "ffn_shexp", il);
+
+            // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+            ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, inp);
+            cb(shared_gate, "shared_expert_gate", il);
+
+            shared_gate = ggml_sigmoid(ctx0, shared_gate);
+            cb(shared_gate, "shared_expert_gate_sigmoid", il);
+
+            ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+            cb(ffn_shexp, "ffn_shexp_gated", il);
+            return ffn_shexp;
+        };
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1525,35 +2296,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps);
+            nullptr, model.layers[il].ffn_gate_up_exps, nullptr, nullptr, build_shexp);
     cb(moe_out, "ffn_moe_out", il);
 
-    // shared experts, as in the Qwen3Next reference
-    if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL,
-                model.layers[il].ffn_gate_shexp, NULL,
-                model.layers[il].ffn_down_shexp, NULL,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
-
-        // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
-        cb(shared_gate, "shared_expert_gate", il);
-
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
-
-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
-        cb(ffn_shexp, "ffn_shexp_gated", il);
-
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
-        cb(cur, "ffn_out", il);
-    } else {
-        cur = moe_out;
-    }
+    cur = moe_out;
+    cb(cur, "ffn_out", il);
 
     return cur;
 }
@@ -1572,10 +2319,13 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        const auto & pmodel = static_cast<const llama_model_qwen4exp &>(model);
+        const int64_t n = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return pmodel.ple_reader ? data->ne[1] == n : rows->ne[0] == n;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * data = nullptr;   // direct mode: staged rows [ple_head_dim, ple_n_heads * n_tokens]
 
     const llama_model & model;
 
@@ -1584,6 +2334,7 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<uint8_t> staging; // direct mode: host side of `data`
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1635,7 +2386,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         // an EOS in the window resets everything at or before it
         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
         // the EOS of the token itself does not cut its own context, as in the reference
-        std::vector<int64_t> ctx(n_gram);
+        // stack buffer: n_gram is bounded to LLAMA_MAX_PLE_NGRAM by load_arch_hparams
+        int64_t ctx[LLAMA_MAX_PLE_NGRAM];
         ctx[0] = tok_of(i);
         bool cut = false;
         for (int64_t s = 1; s < n_gram; ++s) {
@@ -1659,16 +2411,24 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    {
+    const auto & pmodel = static_cast<const llama_model_qwen4exp &>(model);
+    if (pmodel.ple_reader) {
+        const int64_t t_gather = ggml_time_us();
+        staging.resize(idx.size() * pmodel.ple_reader->head_dim * sizeof(float));
+        pmodel.ple_reader->gather(idx.data(), (int64_t) idx.size(), (float *) staging.data());
+        LLAMA_LOG_DEBUG("%s: PLE gather %" PRId64 " rows x %" PRId64 " dims for %" PRId64 " token(s): %.1f MiB F32 in %.2f ms\n",
+                        __func__, (int64_t) idx.size(), pmodel.ple_reader->head_dim, n_tokens,
+                        (double) idx.size() * pmodel.ple_reader->head_dim * sizeof(float) / (1024.0 * 1024.0),
+                        (ggml_time_us() - t_gather) / 1000.0);
+        ggml_backend_tensor_set(data, staging.data(), 0, staging.size());
+    } else {
+        // the direct reader has no mapped pages to prefetch, so this only runs on the lazy mmap path
         ggml_tensor * ple = model.per_layer_tok_embd;
-
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
+        if (model.can_prefetch.count(ple)) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
+        ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
     }
-
-    ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
 
 // Read a conv history out of its own recurrent row and write the new tail back.
@@ -1719,17 +2479,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
-    ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
-    res->add_input(std::move(ple_inp));
+    ggml_tensor * emb = nullptr;
 
-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
-    if (model.per_layer_tok_embd_s) {
-        emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
+    if (static_cast<const llama_model_qwen4exp &>(model).ple_reader) {
+        // direct-read mode: set_input() pre-gathers the rows host-side, so the
+        // staged tensor replaces ggml_get_rows and the table pages stay untouched
+        // F32 matches the ggml_get_rows output type, so the downstream mul_mats
+        // take the same kernels as the baseline path
+        ple_inp->data = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32,
+                                           hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_input(ple_inp->data);
+        ggml_tensor * data = ple_inp->data;
+        res->add_input(std::move(ple_inp));
+
+        // flatten the heads the same way ggml_get_rows would: slowest dimension
+        emb = ggml_reshape_2d(ctx0, data, hparams.ple_head_dim * n_heads, n_tokens);
+    } else {
+        ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+        ggml_set_input(ple_inp->rows);
+        ggml_tensor * rows = ple_inp->rows;
+        res->add_input(std::move(ple_inp));
+
+        // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+        if (model.per_layer_tok_embd_s) {
+            emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
+        }
+        emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     }
-    emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", -1);
 
     return emb;

@@ -17,6 +17,8 @@ add_library(${TARGET} STATIC
     server-decision.h
     server-context.cpp
     server-context.h
+    server-ckpt-store.cpp
+    server-ckpt-store.h
     server-realtime.cpp
     server-realtime.h
     server-stream.cpp
