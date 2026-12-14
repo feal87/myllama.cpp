@@ -2768,7 +2768,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             // host chain: skip the experts served by the VRAM cache. In dio the
             // ids are disk slots, so the skip table must be slot-indexed
             // (host_table is expert-indexed and would be read out of range)
-            gate_up->src[3]       = dc != nullptr ? dc->slot_skip : mc->host_table;
+            gate_up->src[GGML_MUL_MAT_ID_SRC_MOE_SKIP] = dc != nullptr ? dc->slot_skip : mc->host_table;
             gate_up->op_params[0] = dc != nullptr ? 0 : mc->n_slots;
         }
 
@@ -2788,7 +2788,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(up, "ffn_moe_up", il);
 
         if (mc || split_host) {
-            up->src[3]       = dc != nullptr ? dc->slot_skip : mc->host_table;
+            up->src[GGML_MUL_MAT_ID_SRC_MOE_SKIP] = dc != nullptr ? dc->slot_skip : mc->host_table;
             up->op_params[0] = dc != nullptr ? 0 : mc->n_slots;
         }
 
@@ -2802,7 +2802,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(cur, "ffn_moe_gate", il);
 
             if (mc || split_host) {
-                cur->src[3]       = dc != nullptr ? dc->slot_skip : mc->host_table;
+                cur->src[GGML_MUL_MAT_ID_SRC_MOE_SKIP] = dc != nullptr ? dc->slot_skip : mc->host_table;
                 cur->op_params[0] = dc != nullptr ? 0 : mc->n_slots;
             }
         } else {
@@ -2921,7 +2921,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     if (mc || split_host) {
-        experts->src[3]       = dc != nullptr ? dc->slot_skip : mc->host_table;
+        experts->src[GGML_MUL_MAT_ID_SRC_MOE_SKIP] = dc != nullptr ? dc->slot_skip : mc->host_table;
         experts->op_params[0] = dc != nullptr ? 0 : mc->n_slots;
         // this is the final host projection: its cached rows feed the add with
         // the device result, so they must be zeroed. Gate/up rows are dead
@@ -3028,8 +3028,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ggml_tensor * p_gate = build_lora_mm_id(lc->gate, mc_inp, selected_experts_l2);
             cb(p_up,   (std::string(prefix) + "up").c_str(),   il);
             cb(p_gate, (std::string(prefix) + "gate").c_str(), il);
-            p_up->src[3]         = skip;
-            p_gate->src[3]       = skip;
+            p_up->src[GGML_MUL_MAT_ID_SRC_MOE_SKIP]   = skip;
+            p_gate->src[GGML_MUL_MAT_ID_SRC_MOE_SKIP] = skip;
             p_up->op_params[0]   = 0;
             p_gate->op_params[0] = 0;
 
@@ -3058,7 +3058,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
             ggml_tensor * p_down = build_lora_mm_id(lc->down, p_act, selected_experts_l2);
             cb(p_down, (std::string(prefix) + "down").c_str(), il);
-            p_down->src[3]       = skip;
+            p_down->src[GGML_MUL_MAT_ID_SRC_MOE_SKIP] = skip;
             p_down->op_params[0] = 0;
             p_down->op_params[2] = 1;
 

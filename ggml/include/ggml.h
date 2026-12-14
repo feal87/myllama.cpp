@@ -1371,6 +1371,10 @@ extern "C" {
     // indirect matrix multiplication with optional quantization scales
     // scale_as: F32, [1], [n_as] or [n_out, n_as], selected by ids
     // scale_b:  F32, [1] or [n_as], selected by ids
+    // source slot of the llama.cpp MoE expert-cache skip table in a MUL_MAT_ID node
+    // (src[3] is the scale of as, src[4] the scale of b, see ggml_mul_mat_id_ext)
+#define GGML_MUL_MAT_ID_SRC_MOE_SKIP 5
+
     GGML_API struct ggml_tensor * ggml_mul_mat_id_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * as,

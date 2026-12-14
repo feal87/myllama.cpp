@@ -1826,9 +1826,9 @@ static void ggml_compute_forward_mul_mat_id(
 #endif
     }
 
-    // llama MoE GPU expert cache: when src[3] is set it is an I32 table
-    // mapping expert id -> device cache slot, and op_params[0] holds the
-    // "not cached" dummy slot value. Cached experts are served by the
+    // llama MoE GPU expert cache: when src[GGML_MUL_MAT_ID_SRC_MOE_SKIP] is set it
+    // is an I32 table mapping expert id -> device cache slot, and op_params[0]
+    // holds the "not cached" dummy slot value. Cached experts are served by the
     // device-side cache chain, so this op skips them instead of reading the
     // host-RAM weights. op_params[2] selects whether the skipped dst rows are
     // zeroed: only the down projection needs it, the gate/up rows are dead
@@ -1836,8 +1836,8 @@ static void ggml_compute_forward_mul_mat_id(
     const int32_t * moe_tbl   = NULL;
     int32_t         moe_dummy = 0;
     int32_t         moe_zero  = 0;
-    if (dst->src[3]) {
-        moe_tbl   = (const int32_t *) dst->src[3]->data;
+    if (dst->src[GGML_MUL_MAT_ID_SRC_MOE_SKIP]) {
+        moe_tbl   = (const int32_t *) dst->src[GGML_MUL_MAT_ID_SRC_MOE_SKIP]->data;
         moe_dummy = ggml_get_op_params_i32(dst, 0);
         moe_zero  = ggml_get_op_params_i32(dst, 2);
     }
@@ -1876,7 +1876,7 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t iid1 = ir / n_ids;
             const int64_t id   = ir % n_ids;
             const int32_t i02  = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
-            if (moe_tbl[i02] != moe_dummy) {
+            if (i02 < 0 || moe_tbl[i02] != moe_dummy) {
                 memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
             }
         }

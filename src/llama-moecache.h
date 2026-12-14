@@ -105,7 +105,7 @@ struct llama_moe_cache_layer {
 
     ggml_tensor * dev_table  = nullptr; // I32 [1, n_expert] on the device: expert id -> slot, or 0 when not resident
     ggml_tensor * dev_mask   = nullptr; // F32 [1, n_expert] on the device: 1 = resident, 0 = not resident
-    ggml_tensor * host_table = nullptr; // same slots in host memory (CPU mul_mat_id skip via src[3]); non-resident = n_slots
+    ggml_tensor * host_table = nullptr; // same slots in host memory (CPU mul_mat_id skip via src[GGML_MUL_MAT_ID_SRC_MOE_SKIP]); non-resident = n_slots
 };
 
 class llama_moe_cache {
