@@ -23,7 +23,7 @@ leftovers+="|llama_get_memory_available|llama_model_lazy_size|model_lazy|llama_s
 leftovers+="|server_prompt_cache_disk|cache_disk_max_size|cache_disk_min_tokens|CACHE_DISK_MAX_SIZE|CACHE_DISK_MIN_TOKENS|test_cache_disk"
 leftovers+="|prompt-cache-disk|cache-disk-max-size|cache-disk-min-tokens"
 
-if git grep -n -E "$leftovers" -- common src include tests tools; then
+if git grep -n -E "$leftovers" -- common src include tests tools examples; then
     echo "error: upstream MoE cache leftovers found, strip them before committing" >&2
     exit 1
 fi
