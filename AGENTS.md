@@ -15,18 +15,26 @@ This fork carries features upstream does not have. To keep upstream merges cheap
 implementations of the same feature: keep the fork one and drop the upstream one, including its
 leftovers.
 
-Known duplicate:
+Known duplicates:
 
 - Upstream `src/llama-moe-cache.cpp` / `src/llama-moe-cache.h` is a separate GPU cache for MoE
-experts kept in host memory, with `docs/moe-cache.md`, `scripts/moe-cache-tune.py` and
-`tests/test-moe-cache-ops.cpp`. The fork already has `src/llama-moecache.cpp` /
-`src/llama-moecache.h`, driven by the hot-expert ranking (`src/llama-hot-experts.cpp`) and the
-direct-read disk stage. Keep the fork version. After each upstream merge run
-`scripts/fork-post-merge.sh`: it removes the upstream files and fails if the leftovers
-(`moe_cache_size`, `moe_cache_cpu_share`, `moe_cache_ptr`, `--moe-cache-*`, `MOE_CACHE*`) in
-`include/llama.h`, `src/llama-cparams.h`, `src/llama-context.cpp`,
-`common/{common.h,common.cpp,arg.cpp,speculative.cpp}`, `src/CMakeLists.txt`,
-`tests/test-llama-archs.cpp` are still there.
+experts kept in host memory, with `docs/moe-cache.md`, `scripts/moe-cache-tune.py`,
+`tests/test-moe-cache-ops.cpp`, the `--moe-cache-*` / `--moe-cache-fit` options and the borrow
+API (`moe_cache_borrow*`, `sched_shareable`, `compute_shareable`, `ctx_paired`). The fork
+already has `src/llama-moecache.cpp` / `src/llama-moecache.h`, driven by the hot-expert ranking
+(`src/llama-hot-experts.cpp`) and the direct-read disk stage. Keep the fork version.
+- Upstream `server: implement disk cache (#32303)` (and its test/doc follow-ups) adds a disk
+prompt cache that reuses `--cache-disk`, `--cache-disk-max-size` and `--cache-disk-min-tokens`.
+The fork already owns `--cache-disk` / `--cache-disk-max` as the slot checkpoint store
+(`tools/server/server-ckpt-store.*`). Skip or drop the upstream commit and its leftovers
+(`server_prompt_cache_disk`, `cache_disk_max_size`, `cache_disk_min_tokens`,
+`tools/server/tests/unit/test_cache_disk.py`).
+
+After each upstream merge run `scripts/fork-post-merge.sh`: it removes the upstream files and
+fails if the leftovers (above, plus `moe_cache_size`, `moe_cache_cpu_share`, `moe_cache_ptr`,
+`--moe-cache-*`, `MOE_CACHE*`) in `include/llama.h`, `src/llama-cparams.h`,
+`src/llama-context.cpp`, `common/{common.h,common.cpp,arg.cpp,speculative.cpp}`,
+`src/CMakeLists.txt`, `tests/test-llama-archs.cpp` are still there.
 
 > [!NOTE]
 > These instructions apply to ggml-org/llama.cpp only. Forks are exempt.

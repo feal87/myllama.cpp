@@ -892,16 +892,18 @@ struct common_params {
     int32_t i_pos  = -1;  // position of the passkey in the junk text
 
     // imatrix params
-    int32_t n_out_freq  = 10; // output the imatrix every n_out_freq iterations
-    int32_t n_save_freq =  0; // save the imatrix every n_save_freq iterations
-    int32_t i_chunk     =  0; // start processing from this chunk
-    int8_t  imat_dat    =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
+    int32_t n_out_freq     = 10; // output the imatrix every n_out_freq iterations
+    int32_t n_save_freq    =  0; // save the imatrix every n_save_freq iterations
+    int32_t i_chunk        =  0; // start processing from this chunk
+    int8_t  imat_dat       =  0; // whether the legacy imatrix.dat format should be output (gguf <= 0 < dat)
+    int32_t n_probe_chunks =  2; // chunks the dkl probe scores per tensor
 
     bool process_output         = false; // collect data for the output tensor
     bool compute_ppl            = true;  // whether to compute perplexity
     bool show_statistics        = false; // show imatrix statistics per tensor
     bool activation_statistics  = false; // generate data to calculate activation based statistics
     bool parse_special          = false; // whether to parse special tokens during imatrix tokenization
+    bool dkl_probe              = false; // measure the degrade-one delta-KL of each tensor
 
     // cvector-generator params
     int n_pca_batch = 100;
@@ -1142,8 +1144,9 @@ enum common_decision_type {
     COMMON_DECISION_TYPE_UNKNOWN, // a decision model of a type that is not supported
 };
 
-// lfm3-d1: max questions packed in one prompt
-#define COMMON_DECISION_LFM3_D1_SET_SIZE 16
+// lfm3-d1: max questions packed in one prompt, and max positions their answers are read at
+#define COMMON_DECISION_LFM3_D1_SET_SIZE    16
+#define COMMON_DECISION_LFM3_D1_MAX_OUTPUTS 256
 
 common_decision_type common_get_decision_type(const struct llama_model * model);
 
