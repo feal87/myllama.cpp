@@ -13,8 +13,32 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <map>
 #include <regex>
 #include <unordered_set>
+
+const char * llama_upload_category(const char * name) {
+    if (name == nullptr) return "other";
+    if (strcmp(name, "token_embd.weight") == 0 || strcmp(name, "token_embd.scale") == 0) return "embed";
+    if (strncmp(name, "output", 6) == 0) return "lm_head";
+    if (strncmp(name, "blk.", 4) != 0) return "other";
+    const char * dot = strchr(name + 4, '.');
+    if (dot == nullptr) return "other";
+    const char * s = dot + 1;
+    if (strncmp(s, "nextn.", 6) == 0) return "mtp";
+    if (strstr(s, "hc_") != nullptr) return "hyper_connections";
+    if (strstr(s, "norm") != nullptr) return "norms";
+    if (strncmp(s, "attn_compressor", 15) == 0 || strncmp(s, "indexer", 7) == 0) return "indexer_compressor";
+    if (strncmp(s, "attn_output", 11) == 0) return "attn_output";
+    if (strncmp(s, "attn_", 5) == 0 || strncmp(s, "ssm_", 4) == 0) return "attention_mixer";
+    if (strncmp(s, "ffn_", 4) == 0) {
+        if (strstr(s, "_exps.") != nullptr) return "routed_experts";
+        if (strstr(s, "shexp") != nullptr) return "shared_expert";
+        if (strstr(s, "gate_inp") != nullptr || strstr(s, "tid2eid") != nullptr || strstr(s, "exp_probs") != nullptr) return "router";
+        return "ffn_dense";
+    }
+    return "other";
+}
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -1770,6 +1794,7 @@ bool llama_model_loader::load_all_data(
     GGML_ASSERT(size_data != 0 && "call init_mappings() first");
 
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
+    std::map<std::string, std::pair<size_t, size_t>> upload_inv;
 
     // 4 staging buffers for async uploads, each sized 1MB seems to be a good default for single NVMe drives.
     // NVMe raid configurations might require more / larger buffers.
@@ -1919,6 +1944,12 @@ bool llama_model_loader::load_all_data(
             continue;
         }
 
+        if (cur->buffer != nullptr && !ggml_backend_buffer_is_host(cur->buffer)) {
+            auto & slot = upload_inv[llama_upload_category(ggml_get_name(cur))];
+            slot.first += 1;
+            slot.second += n_size;
+        }
+
         const bool from_mapping = use_mmap || lazy.has(cur);
 
         if (from_mapping) {
@@ -2054,6 +2085,20 @@ bool llama_model_loader::load_all_data(
         }
 
         size_done += n_size;
+    }
+
+    if (!upload_inv.empty()) {
+        size_t inv_n = 0, inv_b = 0;
+        for (const auto & it : upload_inv) {
+            inv_n += it.second.first;
+            inv_b += it.second.second;
+        }
+        LLAMA_LOG_INFO("%s: upload inventory (device tensors): %zu tensors, %.1f MiB\n",
+            __func__, inv_n, inv_b / (1024.0 * 1024.0));
+        for (const auto & it : upload_inv) {
+            LLAMA_LOG_INFO("%s:   upload %-20s %4zu tensors %8.1f MiB\n",
+                __func__, it.first.c_str(), it.second.first, it.second.second / (1024.0 * 1024.0));
+        }
     }
 
     // free temporary resources used for async uploads

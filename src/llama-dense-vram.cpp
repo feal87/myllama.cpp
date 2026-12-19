@@ -10,8 +10,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <regex>
 #include <vector>
+
+extern const char * llama_upload_category(const char * name);
 
 struct llama_dense_vram::impl {
     ggml_backend_dev_t dev = nullptr;
@@ -174,6 +177,20 @@ llama_dense_vram::llama_dense_vram(const llama_model & model, const std::string 
     p.hosts = dense_match_tensors(model, patterns);
     for (ggml_tensor * t : p.hosts) {
         p.nbytes += ggml_nbytes(t);
+    }
+    if (!p.hosts.empty()) {
+        std::map<std::string, std::pair<size_t, size_t>> inv;
+        for (const ggml_tensor * t : p.hosts) {
+            auto & slot = inv[llama_upload_category(t->name)];
+            slot.first += 1;
+            slot.second += ggml_nbytes(t);
+        }
+        LLAMA_LOG_INFO("%s: decode slab inventory (host-promoted dense): %zu tensors, %.1f MiB\n",
+            __func__, p.hosts.size(), p.nbytes / (1024.0 * 1024.0));
+        for (const auto & it : inv) {
+            LLAMA_LOG_INFO("%s:   slab   %-20s %4zu tensors %8.1f MiB\n",
+                __func__, it.first.c_str(), it.second.first, it.second.second / (1024.0 * 1024.0));
+        }
     }
     p.armed   = !p.hosts.empty();
     p.regions = dense_regions_from(p.hosts);

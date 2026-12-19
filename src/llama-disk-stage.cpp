@@ -890,6 +890,11 @@ struct llama_disk_stage::impl {
     uint64_t n_drop_excl_floor    = 0;
     uint64_t n_drop_excl_budget   = 0;
     uint64_t n_drop_stop_cap      = 0;
+    uint64_t n_drop_stop_score_layer = 0;
+    uint64_t n_drop_stop_score_token = 0;
+    uint64_t n_drop_stop_real_layer  = 0;
+    uint64_t n_drop_stop_real_token  = 0;
+    uint64_t n_drop_stop_perturb     = 0;
     uint64_t n_drop_cold_all      = 0;
 
     // --disk-stage-drop-measure-every: on every N-th single-token decode the
@@ -2502,6 +2507,10 @@ void llama_disk_stage::print_stats(uint64_t decode_tokens, uint64_t routed, uint
             line("  limited   : floor %.0f%% | budget %.0f%% | caps %.0f%% | dropped %.0f%% (of %" PRIu64 " since warm)",
                  pct(p.n_drop_excl_floor, whole), pct(p.n_drop_excl_budget, whole),
                  pct(p.n_drop_stop_cap, whole), pct(p.n_dropped_routes, whole), p.n_drop_cold_all);
+            line("  caps by   : score-layer %.0f%% | score-token %.0f%% | real-layer %.0f%% | real-token %.0f%% | perturb %.0f%%",
+                 pct(p.n_drop_stop_score_layer, whole), pct(p.n_drop_stop_score_token, whole),
+                 pct(p.n_drop_stop_real_layer, whole), pct(p.n_drop_stop_real_token, whole),
+                 pct(p.n_drop_stop_perturb, whole));
         }
         // per-token drop impact over the whole enabled run. Every token the drop
         // could act on enters all three, so the mean and the low percentiles
@@ -5310,20 +5319,25 @@ bool llama_disk_stage::fill_cache_plan(int il, const int32_t * ids, int64_t n_id
                 const double token_real_budget = (double) p.drop_max_real_mass_token * (p.tok_routed_real + layer_real_routed);
                 const bool   layer_perturb_cap = p.drop_max_perturb > 0.0f && layer_out_sq > 0.0;
                 int32_t decided = 0;
+                int     stop_kind = 0;
                 double  dropped_wn2 = 0.0; // sum over dropped of (w n)^2
                 for (int32_t k = 0; k < budget; ++k) {
                     const double w  = (double) probs[cold[(size_t) k]];
                     const double wr = w * est_norm(cold[(size_t) k]);
                     if (layer_cap && layer_subst_mass + dropped_mass + w > layer_budget) {
+                        stop_kind = 1;
                         break;
                     }
                     if (token_cap && p.tok_dropped_mass + layer_subst_mass + dropped_mass + w > token_budget) {
+                        stop_kind = 2;
                         break;
                     }
                     if (layer_real_cap && dropped_real + wr > layer_real_budget) {
+                        stop_kind = 3;
                         break;
                     }
                     if (token_real_cap && p.tok_dropped_real + dropped_real + wr > token_real_budget) {
+                        stop_kind = 4;
                         break;
                     }
                     // the perturb ceiling: estimate what adding this candidate
@@ -5339,6 +5353,7 @@ bool llama_disk_stage::fill_cache_plan(int il, const int32_t * ids, int64_t n_id
                             const double amp  = wd / (1.0 - wd);
                             const double prt  = tail > 0.0 ? std::sqrt(amp * amp * tail / layer_out_sq) : 0.0;
                             if (prt > (double) p.drop_max_perturb) {
+                                stop_kind = 5;
                                 break;
                             }
                         }
@@ -5355,7 +5370,16 @@ bool llama_disk_stage::fill_cache_plan(int il, const int32_t * ids, int64_t n_id
                     }
                 }
                 // candidates the caps stopped before the budget ran out
-                p.n_drop_stop_cap += (uint64_t) (budget - decided);
+                const uint64_t n_stop = (uint64_t) (budget - decided);
+                p.n_drop_stop_cap += n_stop;
+                switch (stop_kind) {
+                    case 1: p.n_drop_stop_score_layer += n_stop; break;
+                    case 2: p.n_drop_stop_score_token += n_stop; break;
+                    case 3: p.n_drop_stop_real_layer  += n_stop; break;
+                    case 4: p.n_drop_stop_real_token  += n_stop; break;
+                    case 5: p.n_drop_stop_perturb     += n_stop; break;
+                    default: break;
+                }
             }
             // token ceiling accounting: the running budget the next layer sees
             if (p.drop_fraction > 0.0f || p.substitute_enabled()) {
