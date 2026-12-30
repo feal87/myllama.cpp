@@ -1856,9 +1856,14 @@ class ModelBase:
             # if a model need remote code, we will fallback to config.json
             config = AutoConfig.from_pretrained(dir_model, trust_remote_code=False).to_dict()
         except Exception as e:
-            logger.warning(f"Failed to load model config from {dir_model}: {e}")
-            logger.warning("Trying to load config.json instead")
-            with open(dir_model / "config.json", "r", encoding="utf-8") as f:
+            config_path = dir_model / "config.json"
+            if config_path.is_file():
+                logger.debug(f"Failed to load model config from {dir_model}: {e}")
+                logger.debug("Trying to load config.json instead")
+            else:
+                logger.warning(f"Failed to load model config from {dir_model}: {e}")
+                logger.warning("Trying to load config.json instead")
+            with open(config_path, "r", encoding="utf-8") as f:
                 config = json.load(f)
         if "llm_config" in config:
             # rename for InternVL

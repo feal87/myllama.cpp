@@ -154,12 +154,18 @@ class MimoV2Model(TextModel):
         # runtime arrays (sized to extended block_count) are fully populated.
         hybrid = list(self.hparams["hybrid_layer_pattern"]) + [1] * self._n_nextn
         n_head_kv_arr = [n_head_kv_swa if use_swa == 1 else n_head_kv for use_swa in hybrid]
-        self.gguf_writer.add_head_count_kv(n_head_kv_arr)
+        writer = self.gguf_writer
+        arch = writer.arch
+        for key in (gguf.Keys.Attention.HEAD_COUNT_KV,
+                    gguf.Keys.Attention.VALUE_LENGTH,
+                    gguf.Keys.LLM.EXPERT_COUNT):
+            writer.remove_key(key.format(arch=arch))
+        writer.add_head_count_kv(n_head_kv_arr)
 
-        self.gguf_writer.add_sliding_window(self.hparams["sliding_window"])
-        self.gguf_writer.add_sliding_window_pattern(hybrid)
-        self.gguf_writer.add_value_length(self.hparams["v_head_dim"])
-        self.gguf_writer.add_expert_count(self.hparams["n_routed_experts"])
+        writer.add_sliding_window(self.hparams["sliding_window"])
+        writer.add_sliding_window_pattern(hybrid)
+        writer.add_value_length(self.hparams["v_head_dim"])
+        writer.add_expert_count(self.hparams["n_routed_experts"])
         self.gguf_writer.add_expert_feed_forward_length(self.hparams["moe_intermediate_size"])
 
         rope_dim = int(self.hparams["head_dim"] * self.rope_parameters["partial_rotary_factor"])

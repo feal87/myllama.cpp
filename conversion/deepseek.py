@@ -529,6 +529,42 @@ class DeepseekV32Model(DeepseekV2Model):
         self.gguf_writer.add_indexer_top_k(self.hparams["index_topk"])
 
 
+class _LazyInt32HashTable:
+    """GGUF writer tensor for a lazy I64 tid2eid table, converted to I32 when written."""
+
+    def __init__(self, src, name: str):
+        self.name = name
+        self._src = src
+        self.shape = tuple(int(x) for x in src.shape)
+        self.dtype = np.dtype(np.int32)
+        self.nbytes = int(np.prod(self.shape, dtype=np.int64)) * 4
+        self._forge_source_names = tuple(
+            getattr(src, "_forge_source_names", ()) or ())
+
+    def _convert(self) -> np.ndarray:
+        data = LazyTorchTensor.to_eager(self._src)
+        arr = data.to(torch.int32).cpu().numpy()
+        arr = np.ascontiguousarray(arr, dtype=np.int32)
+        if tuple(arr.shape) != self.shape:
+            raise ValueError(
+                f"{self.name}: converted hash routing shape {arr.shape}, expected {self.shape}")
+        return arr
+
+    def iter_chunks(self, start: int = 0):
+        if int(start) > 0:
+            return
+        yield self._convert().tobytes()
+
+    def tofile(self, fout) -> None:
+        written = 0
+        for data in self.iter_chunks():
+            fout.write(data)
+            written += len(data)
+        if written != self.nbytes:
+            raise ValueError(
+                f"{self.name}: streamed {written} bytes, expected {self.nbytes}")
+
+
 @ModelBase.register("DeepseekV4ForCausalLM")
 @ModelBase.example("deepseek-ai/DeepSeek-V4-Flash-Base")
 class DeepseekV4Model(TextModel):
@@ -760,11 +796,11 @@ class DeepseekV4Model(TextModel):
             if name not in self.model_tensors:
                 raise KeyError(f"Missing hash routing tensor {name}")
 
-            data_torch = LazyTorchTensor.to_eager(self.model_tensors[name]())
-            data = data_torch.to(torch.int32).cpu().numpy()
+            src = self.model_tensors[name]()
+            table = _LazyInt32HashTable(src, name)
             new_name = self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE_TID2EID, bid, ".weight")
-            logger.info(f"{new_name}: converted hash routing table to I32, shape = {{{', '.join(str(n) for n in reversed(data.shape))}}}")
-            self.gguf_writer.add_tensor(new_name, data)
+            logger.info(f"{new_name}: converted hash routing table to I32, shape = {{{', '.join(str(n) for n in reversed(table.shape))}}}")
+            self.gguf_writer.add_tensor(new_name, table)
             consumed.append(name)
 
         return consumed
