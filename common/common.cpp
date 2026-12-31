@@ -914,7 +914,7 @@ std::string wstring_to_utf8(const std::wstring & str) {
 }
 #endif
 
-void fs_write_atomic(const std::filesystem::path & path, const std::string & data) {
+void fs_write_atomic(const std::filesystem::path & path, const std::string & data, bool owner_only) {
     // a random suffix gives every writer its own temporary file, across processes and containers
     std::random_device rd;
     const uint64_t id = ((uint64_t) rd() << 32) | rd();
@@ -928,6 +928,17 @@ void fs_write_atomic(const std::filesystem::path & path, const std::string & dat
     }
 
     std::ofstream file(path_tmp, std::ios::binary);
+#if !defined(_WIN32)
+    if (owner_only && file.is_open()) {
+        // before the data is written, the rename keeps the permissions
+        std::filesystem::permissions(path_tmp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, ec);
+        if (ec) {
+            file.setstate(std::ios::failbit);
+        }
+    }
+#else
+    (void) owner_only;
+#endif
     file << data;
     file.close();
 
@@ -998,7 +1009,7 @@ std::filesystem::path fs_get_cache_directory() {
     return cache_directory / "llama.cpp";
 }
 
-std::filesystem::path fs_get_config_directory() {
+static std::filesystem::path fs_get_config_root() {
     std::filesystem::path config_directory;
 #if defined(_WIN32)
     config_directory = common_get_env("APPDATA");
@@ -1011,7 +1022,31 @@ std::filesystem::path fs_get_config_directory() {
         config_directory = get_home_directory() / ".config";
     }
 #endif
-    return config_directory / "llama.cpp";
+    return config_directory;
+}
+
+std::filesystem::path fs_get_legacy_config_directory() {
+    return fs_get_config_root() / "llama.cpp";
+}
+
+std::filesystem::path fs_get_config_directory() {
+    return fs_get_config_root() / "llama";
+}
+
+std::filesystem::path fs_get_data_directory() {
+    std::filesystem::path data_directory = common_get_env("LLAMA_HOME");
+    if (!data_directory.empty()) {
+        return data_directory;
+    }
+#if defined(_WIN32)
+    data_directory = common_get_env("LOCALAPPDATA");
+    if (data_directory.empty()) {
+        throw std::runtime_error("Failed to find %LOCALAPPDATA% directory");
+    }
+    return data_directory / "llama";
+#else
+    return get_home_directory() / ".llama";
+#endif
 }
 
 std::filesystem::path fs_get_cache_file(const std::string & filename) {
@@ -1832,8 +1867,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
 
-    cparams.type_k = params.cache_type_k;
-    cparams.type_v = params.cache_type_v;
+    cparams.type_k   = params.cache_type_k;
+    cparams.type_v   = params.cache_type_v;
+    cparams.type_act = params.act_type;
+
+    cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();
 
     return cparams;
 }
@@ -2304,7 +2342,7 @@ bool common_batch::set_output(int32_t idx, bool value) {
 }
 
 bool common_batch::set_embd(int32_t idx, llama_embd embd) {
-    if (idx < 0 || idx >= size() || tokens[idx].embd.data != nullptr) {
+    if (idx < 0 || idx >= size() || tokens[idx].embd.data != nullptr || tokens[idx].source) {
         return false;
     }
     tokens[idx].embd = embd;
@@ -2336,6 +2374,13 @@ int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq
     return size() - 1;
 }
 
+int32_t common_batch::add_embd(const embd_source & source, int32_t row, size_t width, const llama_pos * pos, llama_seq_id seq_id, bool output) {
+    const int32_t idx = add_embd({ nullptr, 1, width }, pos, seq_id, output);
+    tokens[idx].source = &source;
+    tokens[idx].source_row = row;
+    return idx;
+}
+
 int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq_id seq_id, bool output) {
     token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, { nullptr, 0, 0 }, { nullptr, 0, 0 }, {} };
     t.embd_row = row;
@@ -2353,6 +2398,7 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     llama_batch_ext * res = batch.get();
     llama_batch_ext_clear(res);
 
+    int32_t transferred = off;
     for (int32_t i = off; i < off + n; ++i) {
         const token & t = tokens[i];
 
@@ -2365,6 +2411,18 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
             llama_batch_ext_set_pos(res, idx, t.pos.data());
             if (t.embd.data && !llama_batch_ext_set_embd_token(res, idx, t.embd)) {
                 GGML_ABORT("%s: failed to set the embedding of token %d at index %d\n", __func__, t.id, i);
+            }
+        } else if (t.source) {
+            idx = i - off;
+            if (i >= transferred) {
+                transferred = i + 1;
+                while (transferred < off + n && tokens[transferred].source == t.source &&
+                        tokens[transferred].seq_id == t.seq_id && tokens[transferred].source_row == t.source_row + (transferred - i)) {
+                    ++transferred;
+                }
+                if (t.source->transfer(res, t.seq_id, t.source_row, transferred - i) != idx) {
+                    throw std::runtime_error("failed to transfer embedding rows");
+                }
             }
         } else if (t.embd_row >= 0) {
             idx = llama_batch_ext_add_embd_row(res, t.seq_id, t.embd_row);

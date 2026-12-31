@@ -144,7 +144,7 @@ void llama_model_glm5_next::load_arch_tensors(llama_model_loader & ml) {
             // dense attention over the MLA cache: the indexer graph is never
             // built, so skip its weights. TENSOR_SKIP keeps the file's tensor
             // count intact while loading and allocating nothing.
-            const int  iflags = flags | (full ? 0 : TENSOR_NOT_REQUIRED) |
+            const int  iflags = flags | (full && hparams.sparse_attn ? 0 : TENSOR_NOT_REQUIRED) |
                                 (!hparams.sparse_attn ? TENSOR_SKIP : 0);
 
             layer.indexer_k_norm     = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,     "weight", i), {n_embd_indexer}, iflags);

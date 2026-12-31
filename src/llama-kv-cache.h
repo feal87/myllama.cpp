@@ -5,6 +5,8 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <memory>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -117,6 +119,9 @@ public:
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
+        // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
+                 const char *   mmap_dir = nullptr,
+        const layer_filter_cb & filter_mmap = nullptr,
         // mirror caches (indexer, lightning indexer) track the main cache cell for cell,
         // so they keep one format instead of running their own ladder
                      bool   lazy_enable = true,
@@ -126,6 +131,12 @@ public:
                      uint32_t lazy_min_rung_cells = 0);
 
     ~llama_kv_cache() = default;
+
+    // the K/V of layer il are in the file-backed host buffer
+    bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
+
+    // t (or the tensor it views) is in a --kv-offload-dir file, also in a no-alloc load
+    static bool tensor_in_file(const ggml_tensor * t);
 
     //
     // llama_memory_i
@@ -165,6 +176,8 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    uint32_t n_layers_in_file() const override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -172,6 +185,8 @@ public:
 
     void state_write_range(llama_io_write_i & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags = 0) const override;
     void state_read_range (llama_io_read_i  & io, llama_seq_id seq_id, llama_pos pos_begin, llama_pos pos_end, llama_state_seq_flags flags = 0) override;
+    // see swa_keep_all
+    void set_swa_keep_all(bool value) { swa_keep_all = value; }
 
     //
     // llama_kv_cache specific API
@@ -356,6 +371,9 @@ private:
     bool has_lazy_ladder   = false;
     bool lazy_quant_pending = false;
 
+    // full-size SWA cache (--swa-full): do not recycle or skip cells outside the window, the attention mask still uses n_swa
+    bool swa_keep_all = false;
+
     // SWA
     const uint32_t n_swa = 0;
 
@@ -379,6 +397,16 @@ private:
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+
+    // K/V of the sparse attention layers in a file mapped to host memory (--kv-offload-dir)
+    struct kv_file_map {
+        void * addr = nullptr;
+        size_t size = 0;
+        int    fd   = -1;
+        ~kv_file_map();
+    };
+    std::unique_ptr<kv_file_map> kv_file;
+    std::set<int32_t>            kv_file_layers;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;

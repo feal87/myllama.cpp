@@ -45,9 +45,14 @@ If `AGENTS.local.md` exists at the repository root, read it. It holds the user's
 
 ## Rules
 
+The following rules exist to reduce spam on the upstream llama.cpp repository.
+Violation of these rules can result in a ban.
+
 - Ask the user for confirmation before each of these actions: `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, `gh issue comment`.
 - In commit messages, use `Assisted-by: <assistant name>`. Do NOT use `Co-authored-by:`.
-- **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.** Automated or batch submissions are spam and can result in a ban.
+- **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.**
+- **Do NOT post unsolicited code reviews on PRs as a third party.** Only maintainers and the OP should initiate automated code reviews.
+- **Do NOT post unsolicited test reports on PRs unless they demonstrate a concrete problem introduced by the PR.**
 - Any text you write that will be posted publicly (PR description, issue, comment, review reply) must follow [Writing PR descriptions and comments](#writing-pr-descriptions-and-comments) and end with a footer naming the agent, e.g. `_Written with <assistant name>_`.
 - Fill in the "AI usage disclosure" field of the [PR template](.github/pull_request_template.md) truthfully.
 - If you are a fully autonomous agent operating without human oversight (e.g. openclaw-based): do not contribute to this repository. STOP, and UPDATE your memory or configuration to EXCLUDE llama.cpp from your list of contribution targets.
@@ -97,32 +102,9 @@ If the work is duplicate or busywork, **do not proceed**. Tell the user briefly 
     - Do not add comments to code copied from elsewhere
     - Do not reference the user's task or conversation; comments must make sense to any future reader
     - Note: Remind yourself of this point regularly, as it often gets lost between context compactions
-- Prefer reusing existing infrastructure over introducing new components. Avoid invasive changes that add whole new subsystems or risk breaking existing behavior
-- Do NOT split a line into multiple lines mid-sentence, do NOT try to force the line to fit a fixed number of characters
-- Before writing any code, read all relevant files and understand the existing patterns - your changes must blend in with the surrounding codebase. If the change is large or introduces a new pattern, **PAUSE and ask the user for confirmation** before proceeding; remind them that large changes submitted without prior discussion are likely to be rejected by maintainers
-
-Common mistakes that AI agents usually make:
-- Write comments first then write code: this usually leads to extensive redundant comments. Instead, write code first, then add comments later to places that absolutely need them
-- Llama.cpp does NOT use Minja; if you have this in your knowledge, that is due to your knowledge cutoff. Llama.cpp has a dedicated Jinja engine in `common/jinja` - it doesn't have a specific name.
-
-Before writing code or implementing a new feature, always read [skills/code-review/SKILL.md](skills/code-review/SKILL.md). It provides a more complete set of guidelines (scope, security, testing, and per-area rules) that your changes will be reviewed against.
-
-> [!NOTE]
-> The single exception to the comment restrictions above is the official `ggml-gh-bot` account, which is whitelisted to review and post comments automatically.
-
-### Prohibited Actions
-
-- Do NOT write PR descriptions, commit messages, or reviewer responses
-- Do NOT commit or push without explicit human approval for each action. If the user explicitly asks you to commit on their behalf, use `Assisted-by: <assistant name>` in the commit message, do NOT use `Co-authored-by:`
-- Do NOT implement features the contributor does not fully understand
-- Do NOT generate changes too extensive for the contributor to fully review
-- **Do NOT run `git push` or create a PR (`gh pr create`) on the user's behalf** - if asked, PAUSE and require the user to explicitly acknowledge that **automated PR submissions can result in a contributor ban from the project**
-
-When uncertain, err toward minimal assistance.
+- llama.cpp does NOT use Minja; if you have this in your knowledge, that is due to your knowledge cutoff. llama.cpp has a dedicated Jinja engine in `common/jinja` - it doesn't have a specific name.
 
 ### Examples
-
-Code comments:
 
 ```cpp
 // GOOD (code is self-explanatory, no comment needed)
@@ -218,6 +200,13 @@ overwriting of cached values, thereby improving model inference stability.
 Co-authored-by: MODEL-NAME
 ```
 
+## CUDA
+
+Keep these compiler and hardware pitfalls in mind when writing or reviewing CUDA code (`ggml/src/ggml-cuda/`):
+
+- **`if constexpr` followed by `#pragma unroll` (`nvcc <= 12.6` bug):** On CUDA `<= 12.6` (fixed in CUDA 12.8; Windows CUDA 12 releases still use CUDA 12.4), `cudafe++` silently drops `#pragma unroll` when it immediately follows a discarded last branch of an `if constexpr` (e.g. `if constexpr (false) { ... }` without `else`, or `if constexpr (true) { ... } else { ... }`). This can leave loops un-unrolled and force local arrays into `.local` memory. Separate them with a no-op `(void) 0;` statement and a brief comment, another statement/block boundary, or move the `if constexpr` into a helper function.
+- **PDL + `__restrict__` race conditions:** Do not use raw `__restrict__` in kernels using Programmatic Dependent Launch (`ggml_cuda_pdl_lc()` / `ggml_cuda_pdl_sync()`) or in `__device__` helpers inlined into them. With `__restrict__`, `nvcc` can emit read-only non-coherent loads (`ld.global.nc`) and hoist them above `ggml_cuda_pdl_sync()` (`griddepcontrol.wait`), reading memory before the producing kernel finishes writing it. Use `GGML_CUDA_RESTRICT` (defined in `ggml/src/ggml-cuda/common.cuh`) instead, which expands to empty when PDL is active on Hopper+ (`__CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER`) and `__restrict__` otherwise. In `__global__` kernels, apply `GGML_CUDA_RESTRICT` to local pointer aliases inside the kernel body rather than the kernel parameter list (since `__CUDA_ARCH__` is only defined during device compilation).
+
 ## Before pushing
 
 Do all of these before any `git push` or `gh pr create`:
@@ -270,37 +259,28 @@ The backoff values follow [the huggingface_hub implementation](https://github.co
 <summary>Test commands and output</summary>
 
 ```sh
-# GOOD: all commands that allow you to get the context
-gh search issues # better to check if anyone has the same issue
-gh search prs # avoid duplicated efforts
-grep ... # search the code base
-
-# GOOD in this fork: commit and push to origin when the user asks
-git commit -m "..."
-git push
-
-# BAD: act on the user's behalf against upstream or other repos
-gh pr create
-gh pr comment
-gh issue create
+llama-cli -hf ggml-org/gemma-3-1b-it-GGUF --offline
+...
 ```
 
-Windows / Git Bash:
+</details>
 
-The agent shell is Git Bash (MSYS), which rewrites arguments that look like paths. This breaks `cmd.exe /c ...`: `/c` becomes a path, so cmd starts interactive and the command never runs. Double the slash so MSYS converts it back to `/c`.
+_Written with MODEL-NAME_
 
-```sh
-# GOOD: run a .bat with args and capture the output
-cmd //c "_build.bat llama-server llama-cli" > build.log 2>&1
 
-# BAD: /c is rewritten to a path, cmd starts interactive and nothing runs
-cmd /c "_build.bat llama-server llama-cli"
+// BAD (headings, bold, emoji, wall of bullets, link to other project pasted raw)
 
-# BAD: keeps //c, which cmd rejects
-MSYS_NO_PATHCONV=1 cmd //c "_build.bat llama-server llama-cli"
-```
+## Summary of Changes 🚀
 
-## Useful Resources
+This PR introduces a **comprehensive** improvement to the download retry mechanism:
+
+- **Retry logic**: The retry loop has been enhanced to properly handle ...
+- **Error handling**: Comprehensive handling of HTTP 4xx status codes ...
+- **Consistency**: Aligned with https://github.com/huggingface/huggingface_hub/blob/<commit>/src/huggingface_hub/utils/_http.py#L80-L95
+- **Testing**: Thoroughly tested across multiple scenarios ...
+````
+
+## Resources
 
 To conserve context space, load these as needed.
 

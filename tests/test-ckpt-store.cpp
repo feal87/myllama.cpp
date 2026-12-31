@@ -94,18 +94,18 @@ static void write_mixed_checkpoints(const std::string & dir, const server_tokens
 
     std::vector<uint8_t> tgt(256, 0xab);
 
-    common_prompt_checkpoint valid;
-    CHECK(store.write_checkpoint(0, tgt, {}, {}, valid));
-    valid.n_tokens = 32;
-    valid.pos_min  = 31;
-    valid.pos_max  = 31;
+    auto valid = std::make_shared<common_prompt_checkpoint>();
+    CHECK(store.write_checkpoint(0, tgt, {}, {}, *valid));
+    valid->n_tokens = 32;
+    valid->pos_min  = 31;
+    valid->pos_max  = 31;
 
-    common_prompt_checkpoint stale = valid;
-    stale.n_tokens = (int64_t) tokens.size() + 1;
-    stale.pos_min  = (llama_pos) tokens.size();
-    stale.pos_max  = (llama_pos) tokens.size();
+    auto stale = std::make_shared<common_prompt_checkpoint>(*valid);
+    stale->n_tokens = (int64_t) tokens.size() + 1;
+    stale->pos_min  = (llama_pos) tokens.size();
+    stale->pos_max  = (llama_pos) tokens.size();
 
-    std::list<common_prompt_checkpoint> ckpts = { valid, stale };
+    std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts = { valid, stale };
     store.write_meta(0, tokens, ckpts);
     // the destructor drains the write worker
 }
@@ -130,11 +130,11 @@ static void test_write_filter(const std::string & dir, const server_tokens & tok
 
     server_tokens out_tokens;
     server_ckpt_store::full_state full;
-    std::list<common_prompt_checkpoint> checkpoints;
+    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
     CHECK(store.adopt(0, index, out_tokens, full, checkpoints));
     CHECK(checkpoints.size() == 1);
     if (!checkpoints.empty()) {
-        CHECK(checkpoints.front().n_tokens == 32);
+        CHECK(checkpoints.front()->n_tokens == 32);
     }
 }
 
@@ -149,19 +149,19 @@ static void test_read_tolerance(const std::string & dir, const server_tokens & t
 
         std::vector<uint8_t> tgt(256, 0xcd);
 
-        common_prompt_checkpoint c0;
-        CHECK(store.write_checkpoint(0, tgt, {}, {}, c0));
-        c0.n_tokens = 32;
-        c0.pos_min  = 31;
-        c0.pos_max  = 31;
+        auto c0 = std::make_shared<common_prompt_checkpoint>();
+        CHECK(store.write_checkpoint(0, tgt, {}, {}, *c0));
+        c0->n_tokens = 32;
+        c0->pos_min  = 31;
+        c0->pos_max  = 31;
 
-        common_prompt_checkpoint c1;
-        CHECK(store.write_checkpoint(0, tgt, {}, {}, c1));
-        c1.n_tokens = 48;
-        c1.pos_min  = 47;
-        c1.pos_max  = 47;
+        auto c1 = std::make_shared<common_prompt_checkpoint>();
+        CHECK(store.write_checkpoint(0, tgt, {}, {}, *c1));
+        c1->n_tokens = 48;
+        c1->pos_min  = 47;
+        c1->pos_max  = 47;
 
-        std::list<common_prompt_checkpoint> ckpts = { c0, c1 };
+        std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts = { c0, c1 };
         store.write_meta(0, tokens, ckpts);
     }
 
@@ -184,11 +184,11 @@ static void test_read_tolerance(const std::string & dir, const server_tokens & t
 
     server_tokens out_tokens;
     server_ckpt_store::full_state full;
-    std::list<common_prompt_checkpoint> checkpoints;
+    std::list<std::shared_ptr<const common_prompt_checkpoint>> checkpoints;
     CHECK(store.adopt(0, index, out_tokens, full, checkpoints));
     CHECK(checkpoints.size() == 1);
     if (!checkpoints.empty()) {
-        CHECK(checkpoints.front().n_tokens == 32);
+        CHECK(checkpoints.front()->n_tokens == 32);
     }
 }
 

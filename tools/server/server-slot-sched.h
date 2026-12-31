@@ -171,6 +171,9 @@ struct server_slot_sched {
     // a donor must give at least this many tokens more than the slot of the task already has
     int32_t n_donor_min = 256;
 
+    // another conversation takes the slot: its state is saved only if at least this many tokens would be lost
+    int32_t n_save_min = 256;
+
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
 
